@@ -331,8 +331,12 @@ export default function PublishingStatusPanel({ onQueueUpdated }: PublishingStat
           text: res.data?.message || `Cancelled publishing for @${target.account?.instagram_username || target.id}.`,
         });
       } catch (err: any) {
-        const detail = err.response?.data?.detail || err.message || 'Unable to cancel publishing job.';
+        const rawDetail = err.response?.data?.detail;
         const status = err.response?.status;
+        const detail =
+          status === 404 && (!rawDetail || rawDetail === 'Not Found')
+            ? `Cancel endpoint not found (HTTP 404) at ${API_URL}/publish/${target.id}/cancel. The backend service needs to be redeployed with the latest cancellation update.`
+            : rawDetail || err.message || 'Unable to cancel publishing job.';
         setActionFeedback({
           type: status === 409 ? 'warning' : 'error',
           text: detail,
@@ -375,9 +379,15 @@ export default function PublishingStatusPanel({ onQueueUpdated }: PublishingStat
         text: data.message || 'Cancellation request processed.',
       });
     } catch (err: any) {
+      const rawDetail = err.response?.data?.detail;
+      const status = err.response?.status;
+      const detail =
+        status === 404 && (!rawDetail || rawDetail === 'Not Found')
+          ? `Cancel-all endpoint not found (HTTP 404) at ${API_URL}/publish/cancel-all. The backend service needs to be redeployed with the latest cancellation update.`
+          : rawDetail || err.message || 'Failed to cancel in-progress jobs.';
       setActionFeedback({
         type: 'error',
-        text: err.response?.data?.detail || err.message || 'Failed to cancel in-progress jobs.',
+        text: detail,
       });
     } finally {
       setCancellingAll(false);

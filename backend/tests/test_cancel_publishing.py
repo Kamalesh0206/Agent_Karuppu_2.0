@@ -367,6 +367,37 @@ class CancelPublishingTests(unittest.TestCase):
         self.assertEqual(self.db.query(PublishingQueue).get(job.id).status, "Cancelled")
         self.assertEqual(self.db.query(PublishingLog).filter(PublishingLog.queue_id == job.id).count(), 0)
 
+    def test_cancel_routes_and_api_aliases_are_registered_and_distinguish_missing_job(self):
+        """
+        Verifies the exact routes that returned 404 on the outdated live deployment exist in the app
+        and are reachable with both /publish/... and /api/publish/... prefixes.
+        """
+        paths = main.app.openapi()["paths"]
+        for expected in (
+            "/publish/cancel-all",
+            "/api/publish/cancel-all",
+            "/publish/{id}/cancel",
+            "/api/publish/{id}/cancel",
+        ):
+            self.assertIn(expected, paths)
+            self.assertIn("post", paths[expected])
+
+        # Missing queue ID returns explicit domain message, never generic router 'Not Found'
+        r_missing = self.client.post("/publish/99999/cancel")
+        self.assertEqual(r_missing.status_code, 404)
+        self.assertEqual(r_missing.json()["detail"], "Queue item not found.")
+
+        # Alias /api/publish/{id}/cancel and /api/publish/cancel-all work identically
+        _, jobs = self._create_campaign(self.owner, self.accounts[:3], statuses=["Waiting", "Waiting", "Waiting"])
+        with patch.object(tasks, "broadcast_status"):
+            r_single = self.client.post(f"/api/publish/{jobs[0].id}/cancel")
+            r_all = self.client.post("/api/publish/cancel-all")
+
+        self.assertEqual(r_single.status_code, 200)
+        self.assertEqual(r_single.json()["outcome"], "cancelled")
+        self.assertEqual(r_all.status_code, 200)
+        self.assertEqual(r_all.json()["cancelled_ids"], [jobs[1].id, jobs[2].id])
+
     @classmethod
     def tearDownClass(cls):
         cls.engine.dispose()
