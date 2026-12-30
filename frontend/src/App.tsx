@@ -9,6 +9,11 @@ import {
 import { motion, AnimatePresence } from 'framer-motion';
 import BrandLogo from './components/BrandLogo';
 import { API_URL } from './config.ts';
+import {
+  clearAuthSession,
+  handleUnauthorizedResponse,
+  registerNavigator,
+} from './authSession.ts';
 
 // Axios Interceptor for token expiration handling
 // IMPORTANT: Only clears session JWT tokens, NOT Instagram account data or preferences.
@@ -16,16 +21,7 @@ import { API_URL } from './config.ts';
 axios.interceptors.response.use(
   (response) => response,
   (error) => {
-    if (error.response && error.response.status === 401) {
-      // Only remove the session JWT — never clear all localStorage
-      // This preserves the custom_api_url setting and any user preferences
-      localStorage.removeItem("token");
-      localStorage.removeItem("username");
-      localStorage.removeItem("role");
-      localStorage.removeItem("status");
-      // Note: custom_api_url is intentionally preserved so user doesn't need to reconfigure
-      window.location.href = '/login';
-    }
+    handleUnauthorizedResponse(error);
     return Promise.reject(error);
   }
 );
@@ -83,10 +79,7 @@ const DashboardLayout = () => {
       }
     }
     // Only remove session tokens — never wipe Instagram account data or preferences
-    localStorage.removeItem("token");
-    localStorage.removeItem("username");
-    localStorage.removeItem("role");
-    localStorage.removeItem("status");
+    clearAuthSession();
     navigate("/login");
   };
 
@@ -252,10 +245,20 @@ function ScrollToTop() {
   return null;
 }
 
+function NavigationBridge() {
+  const navigate = useNavigate();
+  useEffect(() => {
+    registerNavigator((to, options) => navigate(to, options));
+    return () => registerNavigator(null);
+  }, [navigate]);
+  return null;
+}
+
 export default function App() {
   return (
     <QueryClientProvider client={queryClient}>
       <Router>
+        <NavigationBridge />
         <ScrollToTop />
         <Routes>
           <Route path="/login" element={<Login />} />

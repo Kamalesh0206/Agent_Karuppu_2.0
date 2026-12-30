@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { useNavigate, Link } from 'react-router-dom';
+import { useNavigate, useLocation, Link } from 'react-router-dom';
 import axios from 'axios';
 import {
   API_URL,
@@ -18,10 +18,23 @@ import BrandLogo from '../components/BrandLogo';
 
 export default function Login() {
   const navigate = useNavigate();
+  const location = useLocation();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+
+  const searchParams = new URLSearchParams(location.search);
+  const sessionExpiredFromRoute =
+    searchParams.get('reason') === 'session_expired' ||
+    Boolean((location.state as { sessionExpired?: boolean } | null)?.sessionExpired);
+  const [showSessionExpired, setShowSessionExpired] = useState(sessionExpiredFromRoute);
+
+  React.useEffect(() => {
+    if (sessionExpiredFromRoute) {
+      setShowSessionExpired(true);
+    }
+  }, [sessionExpiredFromRoute]);
 
   // Mobile & Production API Configuration States
   const [showApiConfig, setShowApiConfig] = useState(isFrontendUrl(API_URL));
@@ -87,6 +100,7 @@ export default function Login() {
     }
 
     setError('');
+    setShowSessionExpired(false);
     setLoading(true);
 
     const loginEndpoints = [
@@ -190,6 +204,16 @@ export default function Login() {
           <h2 className="text-3xl font-black font-outfit text-slate-100 mb-2">Welcome Back</h2>
           <p className="text-sm text-slate-400">Sign in to your The NexRevo publishing console</p>
         </div>
+
+        {showSessionExpired && !error && (
+          <motion.div
+            initial={{ opacity: 0, scale: 0.95 }}
+            animate={{ opacity: 1, scale: 1 }}
+            className="mb-6 p-4 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-300 text-sm font-semibold"
+          >
+            Your session has expired. Please sign in again to continue.
+          </motion.div>
+        )}
 
         {error && (
           <motion.div 
