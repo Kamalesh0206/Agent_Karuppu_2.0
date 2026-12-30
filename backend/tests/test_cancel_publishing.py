@@ -398,6 +398,45 @@ class CancelPublishingTests(unittest.TestCase):
         self.assertEqual(r_all.status_code, 200)
         self.assertEqual(r_all.json()["cancelled_ids"], [jobs[1].id, jobs[2].id])
 
+    def test_cancel_all_requires_auth_and_is_idempotent(self):
+        """Unauthenticated calls return 401 (never 404); repeating cancel-all is idempotent."""
+        _, jobs = self._create_campaign(
+            self.owner,
+            self.accounts,
+            statuses=["QUEUED", "WAITING_CONTAINER", "PUBLISHING", "SUCCESS"],
+        )
+
+        # Unauthenticated request must return 401 Unauthorized, confirming route exists
+        saved_override = main.app.dependency_overrides.pop(main.get_current_user, None)
+        try:
+            r_unauth_all = self.client.post("/publish/cancel-all")
+            r_unauth_single = self.client.post(f"/publish/{jobs[0].id}/cancel")
+        finally:
+            if saved_override is not None:
+                main.app.dependency_overrides[main.get_current_user] = saved_override
+
+        self.assertEqual(r_unauth_all.status_code, 401)
+        self.assertEqual(r_unauth_single.status_code, 401)
+
+        with patch.object(tasks, "broadcast_status"):
+            r_first = self.client.post("/publish/cancel-all")
+            r_second = self.client.post("/publish/cancel-all")
+
+        self.assertEqual(r_first.status_code, 200)
+        self.assertEqual(r_first.json()["cancelled_ids"], [jobs[0].id, jobs[1].id])
+        self.assertEqual(len(r_first.json()["unable_to_cancel"]), 1)
+        self.assertEqual(r_first.json()["unable_to_cancel"][0]["queue_id"], jobs[2].id)
+
+        # Second call cancels nothing new and does not emit an extra cancel-all audit entry
+        self.assertEqual(r_second.status_code, 200)
+        self.assertEqual(r_second.json()["cancelled_ids"], [])
+        self.assertEqual(len(r_second.json()["unable_to_cancel"]), 1)
+
+        summary_audits = self.db.query(AuditLog).filter(
+            AuditLog.description.like("%ran cancel-all%")
+        ).all()
+        self.assertEqual(len(summary_audits), 1)
+
     @classmethod
     def tearDownClass(cls):
         cls.engine.dispose()
