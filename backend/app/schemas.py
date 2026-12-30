@@ -143,6 +143,7 @@ class PostResponse(BaseModel):
     caption: Optional[str] = None
     media_url: str
     media_type: str
+    filename: Optional[str] = None
     created_at: datetime
 
     class Config:

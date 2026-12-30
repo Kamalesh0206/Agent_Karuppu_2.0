@@ -34,8 +34,10 @@ from .security import (
 from .tasks import (
     process_queue_task,
     broadcast_status,
+    cancel_queue_item,
     CLAIMABLE_STATUSES,
     ACTIVE_STATUSES,
+    IN_PROGRESS_STATUSES,
     SUCCESS_STATUSES,
 )
 from .celery_app import celery_app
@@ -2116,6 +2118,115 @@ def retry_failed_publish_item(id: int, background_tasks: BackgroundTasks, db: Se
     )
 
     return {"detail": "Retry enqueued successfully.", "queue_id": int(item.id), "worker_mode": worker_mode}
+
+@app.post("/publish/cancel-all")
+@app.post("/api/publish/cancel-all")
+def cancel_all_in_progress_publish_items(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Cancel every currently in-progress publishing job owned by the current user.
+    Jobs already being sent to Instagram (PUBLISHING) or already published are NOT marked cancelled.
+    """
+    items = (
+        db.query(PublishingQueue)
+        .join(Post)
+        .filter(
+            Post.user_id == current_user.id,
+            PublishingQueue.status.in_(IN_PROGRESS_STATUSES),
+        )
+        .order_by(PublishingQueue.id.asc())
+        .all()
+    )
+
+    cancelled_ids: List[int] = []
+    already_cancelled_ids: List[int] = []
+    completed_ids: List[int] = []
+    unable_to_cancel: List[dict] = []
+
+    for item in items:
+        result = cancel_queue_item(
+            db=db,
+            queue_id=int(item.id),
+            actor_user_id=current_user.id,
+            actor_username=current_user.username,
+        )
+        outcome = result.get("outcome")
+        if outcome == "cancelled":
+            cancelled_ids.append(int(item.id))
+        elif outcome == "already_cancelled":
+            already_cancelled_ids.append(int(item.id))
+        elif outcome == "completed":
+            completed_ids.append(int(item.id))
+        elif outcome == "unable_to_cancel":
+            unable_to_cancel.append({
+                "queue_id": int(item.id),
+                "status": result.get("status"),
+                "message": result.get("message"),
+            })
+
+    if cancelled_ids:
+        create_audit_log(
+            db=db,
+            action="Publishing Cancelled",
+            description=(
+                f"User '{current_user.username}' ran cancel-all: "
+                f"cancelled={len(cancelled_ids)}, unable_to_cancel={len(unable_to_cancel)}, completed={len(completed_ids)}."
+            ),
+            user_id=current_user.id,
+        )
+
+    parts = []
+    if cancelled_ids:
+        parts.append(f"Cancelled {len(cancelled_ids)} job(s)")
+    if unable_to_cancel:
+        parts.append(f"{len(unable_to_cancel)} unable to cancel")
+    if completed_ids:
+        parts.append(f"{len(completed_ids)} already published")
+    summary_msg = "; ".join(parts) + "." if parts else "No in-progress publishing jobs to cancel."
+
+    return {
+        "cancelled_ids": cancelled_ids,
+        "already_cancelled_ids": already_cancelled_ids,
+        "completed_ids": completed_ids,
+        "unable_to_cancel": unable_to_cancel,
+        "message": summary_msg,
+    }
+
+@app.post("/publish/{id}/cancel")
+@app.post("/api/publish/{id}/cancel")
+def cancel_single_publish_item(
+    id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Safely and idempotently cancel a single publishing queue item.
+    Only the post owner or an Admin / Super Admin may cancel a job.
+    """
+    item = db.query(PublishingQueue).filter(PublishingQueue.id == id).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Queue item not found.")
+
+    post = db.query(Post).filter(Post.id == item.post_id).first()
+    is_admin = current_user.role in ["Super Admin", "Admin"]
+    if not is_admin and (not post or post.user_id != current_user.id):
+        raise HTTPException(status_code=403, detail="You are not authorized to cancel this publishing job.")
+
+    result = cancel_queue_item(
+        db=db,
+        queue_id=id,
+        actor_user_id=current_user.id,
+        actor_username=current_user.username,
+    )
+    outcome = result.get("outcome")
+    if outcome in ("completed", "unable_to_cancel"):
+        raise HTTPException(
+            status_code=409,
+            detail=result.get("message", "Unable to cancel this publishing job."),
+        )
+    return result
 
 @app.get("/publish-history/{id}/logs", response_model=List[PublishingLogResponse])
 @app.get("/api/publish-history/{id}/logs", response_model=List[PublishingLogResponse])

@@ -4,9 +4,19 @@ import { API_URL, WS_URL } from '../config.ts';
 import { 
   ChevronUp, ChevronDown, Play, RefreshCw, AlertTriangle, CheckCircle2, 
   Clock, Search, Filter, Copy, FileCode, Layers, ExternalLink, X, RotateCcw, 
-  Info, Sparkles, Image as ImageIcon, Video, User, ChevronLeft, ChevronRight, Hash
+  Info, Sparkles, Image as ImageIcon, Video, User, ChevronLeft, ChevronRight, Hash, Ban
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
+import {
+  canCancelQueueItem,
+  filterQueueItems,
+  isQueueCancelled,
+  isQueueFailed,
+  isQueueInProgress,
+  isQueuePending,
+  isQueuePublishingInFlight,
+  isQueueSuccess,
+} from '../publishingQueueUtils.ts';
 
 export interface QueueItem {
   id: number;
@@ -32,6 +42,7 @@ export interface QueueItem {
   account?: {
     id: number;
     instagram_username: string;
+    business_name?: string | null;
     profile_picture?: string | null;
     group_name?: string | null;
   };
@@ -83,8 +94,22 @@ export default function PublishingStatusPanel({ onQueueUpdated }: PublishingStat
   // Active Status Sub-Filter ("all" | "success" | "failed" | "pending")
   const [statusSubFilter, setStatusSubFilter] = useState<'all' | 'success' | 'failed' | 'pending'>('all');
 
-  // Search Query
+  // Search Query (Status tab) and dedicated In Progress search query
   const [searchQuery, setSearchQuery] = useState('');
+  const [inProgressSearchQuery, setInProgressSearchQuery] = useState('');
+
+  // Cancellation state & feedback
+  const [confirmCancel, setConfirmCancel] = useState<
+    | { mode: 'single'; item: QueueItem }
+    | { mode: 'all'; count: number }
+    | null
+  >(null);
+  const [cancellingIds, setCancellingIds] = useState<Record<number, boolean>>({});
+  const [cancellingAll, setCancellingAll] = useState(false);
+  const [actionFeedback, setActionFeedback] = useState<{
+    type: 'success' | 'warning' | 'error';
+    text: string;
+  } | null>(null);
 
   // Data states
   const [queueItems, setQueueItems] = useState<QueueItem[]>([]);
@@ -202,39 +227,10 @@ export default function PublishingStatusPanel({ onQueueUpdated }: PublishingStat
   }, []);
 
   // Helper status checkers
-  const isInProgress = (status: string) => {
-    const s = (status || '').toUpperCase();
-    return [
-      "WAITING",
-      "PREPARING",
-      "UPLOADING",
-      "CONTAINER CREATED",
-      "DOWNLOADING",
-      "VALIDATING",
-      "CREATING_CONTAINER",
-      "WAITING_CONTAINER",
-      "PUBLISHING",
-      "RETRYING",
-      "QUEUED",
-      "PENDING",
-      "PENDING QUEUE SLOT"
-    ].includes(s) && !["SUCCESS", "COMPLETED", "FAILED", "CANCELLED", "ERROR"].includes(s);
-  };
-
-  const isSuccess = (status: string) => {
-    const s = (status || '').toUpperCase();
-    return ["SUCCESS", "COMPLETED"].includes(s);
-  };
-
-  const isFailed = (status: string) => {
-    const s = (status || '').toUpperCase();
-    return ["FAILED", "CANCELLED", "ERROR"].includes(s);
-  };
-
-  const isPending = (status: string) => {
-    const s = (status || '').toUpperCase();
-    return ["QUEUED", "WAITING", "PREPARING", "PENDING", "PENDING QUEUE SLOT", "RETRYING"].includes(s);
-  };
+  const isInProgress = isQueueInProgress;
+  const isSuccess = isQueueSuccess;
+  const isFailed = isQueueFailed;
+  const isPending = isQueuePending;
 
   const canRetry = (status: string) => {
     return isFailed(status) || isPending(status);
@@ -250,21 +246,8 @@ export default function PublishingStatusPanel({ onQueueUpdated }: PublishingStat
   const failedList = queueItems.filter(item => isFailed(item.status));
   const pendingList = queueItems.filter(item => isPending(item.status));
 
-  // Search filtering logic across Progress ID, Username, Workspace / Group, Caption
-  const applySearchFilter = (items: QueueItem[]) => {
-    if (!searchQuery.trim()) return items;
-    const query = searchQuery.toLowerCase().trim();
-    return items.filter(item => {
-      const matchId = String(item.id).includes(query) || `#${item.id}`.includes(query);
-      const matchAccount = (item.account?.instagram_username || '').toLowerCase().includes(query);
-      const matchGroup = (item.account?.group_name || '').toLowerCase().includes(query);
-      const matchCaption = (item.post?.caption || '').toLowerCase().includes(query);
-      return matchId || matchAccount || matchGroup || matchCaption;
-    });
-  };
-
-  // Current active filtered list for "In Progress"
-  const filteredInProgress = applySearchFilter(inProgressList);
+  // Current active filtered list for "In Progress" (dedicated search bar, never changes job state)
+  const filteredInProgress = filterQueueItems(inProgressList, inProgressSearchQuery);
 
   // Current active filtered list for "Status"
   const rawStatusByFilter = statusSubFilter === 'all' ? queueItems :
@@ -272,7 +255,7 @@ export default function PublishingStatusPanel({ onQueueUpdated }: PublishingStat
                            statusSubFilter === 'failed' ? failedList :
                            pendingList;
 
-  const filteredStatusList = applySearchFilter(rawStatusByFilter);
+  const filteredStatusList = filterQueueItems(rawStatusByFilter, searchQuery);
 
   // Pagination for Status Tab
   const totalPages = Math.ceil(filteredStatusList.length / itemsPerPage) || 1;
@@ -290,9 +273,85 @@ export default function PublishingStatusPanel({ onQueueUpdated }: PublishingStat
       fetchData();
       if (onQueueUpdated) onQueueUpdated();
     } catch (err: any) {
-      alert(`Retry failed: ${err.response?.data?.detail || err.message}`);
+      setActionFeedback({
+        type: 'error',
+        text: `Retry failed: ${err.response?.data?.detail || err.message}`,
+      });
     } finally {
       setRetryingIds(prev => ({ ...prev, [queueId]: false }));
+    }
+  };
+
+  const requestCancelSingle = (item: QueueItem, e?: React.MouseEvent) => {
+    if (e) e.stopPropagation();
+    setActionFeedback(null);
+    setConfirmCancel({ mode: 'single', item });
+  };
+
+  const requestCancelAll = () => {
+    if (inProgressList.length === 0) return;
+    setActionFeedback(null);
+    setConfirmCancel({ mode: 'all', count: inProgressList.length });
+  };
+
+  const executeConfirmedCancel = async () => {
+    if (!confirmCancel) return;
+    const token = localStorage.getItem("token");
+    if (!token) {
+      setConfirmCancel(null);
+      return;
+    }
+
+    if (confirmCancel.mode === 'single') {
+      const target = confirmCancel.item;
+      setConfirmCancel(null);
+      setCancellingIds(prev => ({ ...prev, [target.id]: true }));
+      try {
+        const res = await axios.post(`${API_URL}/publish/${target.id}/cancel`, {}, {
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        const outcome = res.data?.outcome;
+        setActionFeedback({
+          type: outcome === 'already_cancelled' ? 'warning' : 'success',
+          text: res.data?.message || `Cancelled publishing for @${target.account?.instagram_username || target.id}.`,
+        });
+      } catch (err: any) {
+        const detail = err.response?.data?.detail || err.message || 'Unable to cancel publishing job.';
+        const status = err.response?.status;
+        setActionFeedback({
+          type: status === 409 ? 'warning' : 'error',
+          text: detail,
+        });
+      } finally {
+        setCancellingIds(prev => ({ ...prev, [target.id]: false }));
+        await fetchData();
+        if (onQueueUpdated) onQueueUpdated();
+      }
+      return;
+    }
+
+    setConfirmCancel(null);
+    setCancellingAll(true);
+    try {
+      const res = await axios.post(`${API_URL}/publish/cancel-all`, {}, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const data = res.data || {};
+      const hasWarnings =
+        (data.unable_to_cancel?.length || 0) > 0 || (data.completed_ids?.length || 0) > 0;
+      setActionFeedback({
+        type: hasWarnings ? 'warning' : 'success',
+        text: data.message || 'Cancellation request processed.',
+      });
+    } catch (err: any) {
+      setActionFeedback({
+        type: 'error',
+        text: err.response?.data?.detail || err.message || 'Failed to cancel in-progress jobs.',
+      });
+    } finally {
+      setCancellingAll(false);
+      await fetchData();
+      if (onQueueUpdated) onQueueUpdated();
     }
   };
 
@@ -325,7 +384,10 @@ export default function PublishingStatusPanel({ onQueueUpdated }: PublishingStat
     if (["SUCCESS", "COMPLETED"].includes(s)) {
       return "bg-green-500/10 border-green-500/30 text-green-400";
     }
-    if (["FAILED", "CANCELLED", "ERROR"].includes(s)) {
+    if (isQueueCancelled(s)) {
+      return "bg-slate-700/30 border-slate-600/50 text-slate-300";
+    }
+    if (["FAILED", "ERROR"].includes(s)) {
       return "bg-red-500/10 border-red-500/30 text-red-400";
     }
     if (["QUEUED", "WAITING", "PREPARING", "PENDING", "PENDING QUEUE SLOT", "RETRYING"].includes(s)) {
@@ -529,15 +591,85 @@ export default function PublishingStatusPanel({ onQueueUpdated }: PublishingStat
             {/* TAB CONTENT 1: IN PROGRESS */}
             {activeTab === 'in_progress' && (
               <div className="p-5 sm:p-6 space-y-4">
+                {/* Feedback Banner */}
+                {actionFeedback && (
+                  <div
+                    className={`p-3 rounded-xl border text-xs font-semibold flex items-center justify-between gap-3 ${
+                      actionFeedback.type === 'success'
+                        ? 'bg-green-500/10 border-green-500/30 text-green-300'
+                        : actionFeedback.type === 'warning'
+                        ? 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                        : 'bg-red-500/10 border-red-500/30 text-red-300'
+                    }`}
+                  >
+                    <span>{actionFeedback.text}</span>
+                    <button
+                      type="button"
+                      onClick={() => setActionFeedback(null)}
+                      className="text-current opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+                      aria-label="Dismiss message"
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
+                )}
+
+                {/* In Progress Search & Cancel All Controls */}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="relative flex-1 min-w-[200px]">
+                    <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
+                    <input
+                      type="text"
+                      value={inProgressSearchQuery}
+                      onChange={(e) => setInProgressSearchQuery(e.target.value)}
+                      placeholder="Search in-progress by @username, account, caption, post ID..."
+                      aria-label="Search in-progress publishing items"
+                      className="w-full pl-9 pr-8 py-2 bg-slate-900/90 border border-slate-800 focus:border-purple-500/50 focus:ring-1 focus:ring-purple-500/50 rounded-xl text-xs text-slate-200 placeholder:text-slate-500 outline-none transition-all"
+                    />
+                    {inProgressSearchQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setInProgressSearchQuery('')}
+                        className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300 cursor-pointer"
+                        aria-label="Clear in-progress search"
+                      >
+                        <X size={12} />
+                      </button>
+                    )}
+                  </div>
+
+                  {inProgressList.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={requestCancelAll}
+                      disabled={cancellingAll}
+                      className="px-3.5 py-2 rounded-xl border border-red-500/30 bg-red-500/10 hover:bg-red-500/20 text-red-300 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-all disabled:opacity-50 shrink-0"
+                    >
+                      <Ban size={13} />
+                      <span>{cancellingAll ? 'Cancelling...' : `Cancel all (${inProgressList.length})`}</span>
+                    </button>
+                  )}
+                </div>
+
+                {inProgressSearchQuery.trim() && inProgressList.length > 0 && (
+                  <p className="text-[11px] font-mono text-slate-400">
+                    Showing {filteredInProgress.length} of {inProgressList.length} in-progress job(s)
+                  </p>
+                )}
+
                 {filteredInProgress.length === 0 ? (
                   <div className="text-center py-12 px-4 rounded-2xl bg-slate-950/40 border border-slate-900 space-y-3">
                     <div className="w-12 h-12 rounded-full bg-purple-500/10 border border-purple-500/20 text-purple-400 flex items-center justify-center mx-auto">
-                      <CheckCircle2 size={24} />
+                      {inProgressList.length > 0 ? <Search size={22} /> : <CheckCircle2 size={24} />}
                     </div>
                     <div>
-                      <h4 className="text-sm font-bold text-slate-200">No Active Publishing Tasks</h4>
+                      <h4 className="text-sm font-bold text-slate-200">
+                        {inProgressList.length > 0 ? 'No Matching In-Progress Jobs' : 'No Active Publishing Tasks'}
+                      </h4>
                       <p className="text-xs text-slate-500 mt-1 max-w-sm mx-auto">
-                        All queued jobs have completed processing. Select accounts and publish a campaign to track progress here.
+                        {inProgressList.length > 0
+                          ? 'No in-progress items matched your search. Jobs continue running unaffected.'
+                          : 'All queued jobs have completed processing. Select accounts and publish a campaign to track progress here.'}
                       </p>
                     </div>
                   </div>
@@ -600,8 +732,8 @@ export default function PublishingStatusPanel({ onQueueUpdated }: PublishingStat
                             </div>
                           </div>
 
-                          {/* Right: Status Pill & Percentage */}
-                          <div className="text-right shrink-0 space-y-1">
+                          {/* Right: Status Pill, Percentage & Cancel */}
+                          <div className="text-right shrink-0 space-y-1.5 flex flex-col items-end">
                             <span className={`inline-flex items-center gap-1 px-3 py-1 rounded-xl text-xs font-extrabold uppercase border ${getBadgeStyle(item.status)}`}>
                               <RefreshCw size={12} className="animate-spin" />
                               {item.status}
@@ -609,6 +741,25 @@ export default function PublishingStatusPanel({ onQueueUpdated }: PublishingStat
                             <p className="text-xs font-mono font-bold text-slate-300">
                               {item.progress_percent}%
                             </p>
+                            {canCancelQueueItem(item.status) ? (
+                              <button
+                                type="button"
+                                onClick={(e) => requestCancelSingle(item, e)}
+                                disabled={cancellingIds[item.id] || cancellingAll}
+                                className="px-2.5 py-1 rounded-lg border border-red-500/30 bg-red-500/10 hover:bg-red-500/20 text-red-300 text-[10px] font-bold flex items-center gap-1 cursor-pointer transition-all disabled:opacity-50"
+                                title={`Cancel publishing for @${item.account?.instagram_username || 'account'}`}
+                              >
+                                <Ban size={10} />
+                                <span>{cancellingIds[item.id] ? 'Cancelling...' : 'Cancel'}</span>
+                              </button>
+                            ) : isQueuePublishingInFlight(item.status) ? (
+                              <span
+                                className="px-2 py-0.5 rounded-lg border border-amber-500/30 bg-amber-500/10 text-amber-300 text-[10px] font-bold"
+                                title="Unable to cancel while Instagram publish request is in flight"
+                              >
+                                Publishing (cannot cancel)
+                              </span>
+                            ) : null}
                           </div>
                         </div>
 
@@ -933,22 +1084,35 @@ export default function PublishingStatusPanel({ onQueueUpdated }: PublishingStat
               </div>
 
               {/* Modal Footer */}
-              <div className="p-4 bg-slate-950 border-t border-slate-800 flex justify-between items-center gap-4">
-                {canRetry(selectedDetailItem.status) ? (
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      handleRetry(selectedDetailItem.id, e);
-                      setSelectedDetailItem(null);
-                    }}
-                    className="px-5 py-2.5 bg-purple-500 hover:bg-purple-400 text-slate-950 font-bold rounded-xl text-xs flex items-center gap-2 cursor-pointer transition-all"
-                  >
-                    <RotateCcw size={14} />
-                    <span>{isFailed(selectedDetailItem.status) ? "Retry Publishing Now" : "Retry Stuck Job Now"}</span>
-                  </button>
-                ) : (
-                  <div />
-                )}
+              <div className="p-4 bg-slate-950 border-t border-slate-800 flex justify-between items-center gap-4 flex-wrap">
+                <div className="flex items-center gap-2">
+                  {canRetry(selectedDetailItem.status) && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        handleRetry(selectedDetailItem.id, e);
+                        setSelectedDetailItem(null);
+                      }}
+                      className="px-5 py-2.5 bg-purple-500 hover:bg-purple-400 text-slate-950 font-bold rounded-xl text-xs flex items-center gap-2 cursor-pointer transition-all"
+                    >
+                      <RotateCcw size={14} />
+                      <span>{isFailed(selectedDetailItem.status) ? "Retry Publishing Now" : "Retry Stuck Job Now"}</span>
+                    </button>
+                  )}
+                  {canCancelQueueItem(selectedDetailItem.status) && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        requestCancelSingle(selectedDetailItem, e);
+                        setSelectedDetailItem(null);
+                      }}
+                      className="px-4 py-2.5 bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 text-red-300 font-bold rounded-xl text-xs flex items-center gap-2 cursor-pointer transition-all"
+                    >
+                      <Ban size={14} />
+                      <span>Cancel Job</span>
+                    </button>
+                  )}
+                </div>
 
                 <button
                   type="button"
@@ -956,6 +1120,55 @@ export default function PublishingStatusPanel({ onQueueUpdated }: PublishingStat
                   className="px-5 py-2.5 bg-slate-900 hover:bg-slate-800 text-slate-200 font-bold rounded-xl text-xs border border-slate-800 cursor-pointer transition-all"
                 >
                   Close
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* CANCEL CONFIRMATION MODAL */}
+      <AnimatePresence>
+        {confirmCancel && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+              className="bg-slate-900 border border-red-500/30 w-full max-w-md rounded-2xl shadow-2xl p-6 space-y-4"
+            >
+              <div className="flex items-start gap-3">
+                <div className="p-2 rounded-xl bg-red-500/10 border border-red-500/20 text-red-400 shrink-0">
+                  <AlertTriangle size={20} />
+                </div>
+                <div className="space-y-1">
+                  <h3 className="text-base font-bold text-slate-100 font-outfit">
+                    {confirmCancel.mode === 'all'
+                      ? `Cancel all ${confirmCancel.count} in-progress job(s)?`
+                      : `Cancel publishing for @${confirmCancel.item.account?.instagram_username || 'account'}?`}
+                  </h3>
+                  <p className="text-xs text-slate-400 leading-relaxed">
+                    {confirmCancel.mode === 'all'
+                      ? 'This will cancel all queued and pre-publish items. Jobs already being sent to Instagram or already published cannot be cancelled and will keep their accurate status.'
+                      : `Job #${confirmCancel.item.id} will be stopped before publishing. Other Instagram accounts in the same campaign will continue unaffected.`}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setConfirmCancel(null)}
+                  className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold cursor-pointer transition-all"
+                >
+                  Keep Publishing
+                </button>
+                <button
+                  type="button"
+                  onClick={executeConfirmedCancel}
+                  className="px-4 py-2 rounded-xl bg-red-500 hover:bg-red-400 text-slate-950 text-xs font-bold cursor-pointer transition-all"
+                >
+                  {confirmCancel.mode === 'all' ? 'Confirm Cancel All' : 'Confirm Cancel'}
                 </button>
               </div>
             </motion.div>

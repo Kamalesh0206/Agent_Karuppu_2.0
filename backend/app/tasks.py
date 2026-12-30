@@ -31,7 +31,28 @@ ACTIVE_STATUSES = [
     "WAITING_CONTAINER",
     "PUBLISHING",
 ]
+LEGACY_ACTIVE_STATUSES = [
+    "Preparing",
+    "Uploading",
+    "Container Created",
+]
+CANCELLED_STATUSES = ["Cancelled", "CANCELLED"]
+CANCELLABLE_PRE_PUBLISH_STATUSES = [
+    *CLAIMABLE_STATUSES,
+    "DOWNLOADING",
+    "VALIDATING",
+    "CREATING_CONTAINER",
+    "WAITING_CONTAINER",
+    *LEGACY_ACTIVE_STATUSES,
+]
+IN_FLIGHT_PUBLISH_STATUSES = ["PUBLISHING"]
+IN_PROGRESS_STATUSES = [
+    *CLAIMABLE_STATUSES,
+    *ACTIVE_STATUSES,
+    *LEGACY_ACTIVE_STATUSES,
+]
 SUCCESS_STATUSES = ["SUCCESS", "Completed"]
+FAILED_STATUSES = ["FAILED", "Failed", "ERROR", "Error"]
 TRANSIENT_HTTP_STATUSES = {429, 500, 502, 503, 504}
 MAX_RETRIES = 3
 
@@ -53,6 +74,157 @@ def broadcast_status(queue_id: int, payload: dict):
         }))
     except Exception as e:
         logger.error(f"Failed to publish WebSocket progress update to Redis: {e}")
+
+
+def _is_cancelled(db, queue_id: int) -> bool:
+    """Check the persisted queue status directly so worker steps respect cancellations immediately."""
+    row = db.query(PublishingQueue.status).filter(PublishingQueue.id == queue_id).first()
+    return bool(row and row[0] in CANCELLED_STATUSES)
+
+
+def _transition_if_not_cancelled(
+    db,
+    queue_id: int,
+    status_value: str,
+    current_step: str,
+    progress_percent: int,
+    elapsed_time: int,
+) -> bool:
+    """
+    Atomically advance a job's stage only if it has not been cancelled.
+    Returns True if the transition succeeded, False if the job was cancelled or missing.
+    """
+    updated = db.query(PublishingQueue).filter(
+        PublishingQueue.id == queue_id,
+        PublishingQueue.status.notin_(CANCELLED_STATUSES),
+    ).update(
+        {
+            PublishingQueue.status: status_value,
+            PublishingQueue.current_step: current_step,
+            PublishingQueue.progress_percent: progress_percent,
+            PublishingQueue.elapsed_time: elapsed_time,
+        },
+        synchronize_session=False,
+    )
+    db.commit()
+    return updated == 1
+
+
+def cancel_queue_item(db, queue_id: int, actor_user_id: int, actor_username: str) -> dict:
+    """
+    Safely and idempotently cancel a single PublishingQueue item.
+    - Already cancelled -> idempotent already_cancelled (no duplicate audit log).
+    - Already published / in PublishingHistory -> completed (never marks published post as cancelled).
+    - Actively in PUBLISHING -> unable_to_cancel (prevents misreporting an in-flight Meta publish).
+    - Queued / pre-publish -> atomically updated to Cancelled + audit logged (no tokens/secrets).
+    """
+    item = db.query(PublishingQueue).filter(PublishingQueue.id == queue_id).first()
+    if not item:
+        return {"outcome": "not_found", "queue_id": queue_id, "message": "Queue item not found."}
+
+    post_id = int(item.post_id)
+    account_id = int(item.account_id)
+    account = item.account
+    username = (account.instagram_username if account else None) or f"account_{account_id}"
+
+    if item.status in CANCELLED_STATUSES:
+        return {
+            "outcome": "already_cancelled",
+            "queue_id": queue_id,
+            "status": "Cancelled",
+            "message": f"Publishing for @{username} is already cancelled.",
+        }
+
+    existing_history = db.query(PublishingHistory).filter(
+        PublishingHistory.post_id == post_id,
+        PublishingHistory.account_id == account_id,
+    ).first()
+    if item.status in SUCCESS_STATUSES or existing_history:
+        if existing_history and item.status not in SUCCESS_STATUSES:
+            item.status = "SUCCESS"
+            item.current_step = "Completed (already published)"
+            item.progress_percent = 100
+            db.commit()
+        return {
+            "outcome": "completed",
+            "queue_id": queue_id,
+            "status": "SUCCESS",
+            "message": f"Unable to cancel: @{username} has already been published on Instagram.",
+        }
+
+    if item.status in FAILED_STATUSES:
+        return {
+            "outcome": "unable_to_cancel",
+            "queue_id": queue_id,
+            "status": item.status,
+            "message": f"Unable to cancel: job for @{username} already ended with status {item.status}.",
+        }
+
+    if item.status in IN_FLIGHT_PUBLISH_STATUSES:
+        return {
+            "outcome": "unable_to_cancel",
+            "queue_id": queue_id,
+            "status": item.status,
+            "message": f"Unable to cancel: post for @{username} is currently being published to Instagram.",
+        }
+
+    updated = db.query(PublishingQueue).filter(
+        PublishingQueue.id == queue_id,
+        PublishingQueue.status.in_(CANCELLABLE_PRE_PUBLISH_STATUSES),
+    ).update(
+        {
+            PublishingQueue.status: "Cancelled",
+            PublishingQueue.current_step: "Cancelled by user",
+        },
+        synchronize_session=False,
+    )
+    db.commit()
+
+    if updated == 1:
+        broadcast_status(queue_id, {
+            "status": "Cancelled",
+            "current_step": "Cancelled by user",
+        })
+        db.add(AuditLog(
+            user_id=actor_user_id,
+            action="Publishing Cancelled",
+            description=(
+                f"User '{actor_username}' cancelled publishing Queue ID {queue_id} "
+                f"(Post ID {post_id}, @{username})."
+            ),
+        ))
+        db.commit()
+        return {
+            "outcome": "cancelled",
+            "queue_id": queue_id,
+            "status": "Cancelled",
+            "message": f"Cancelled publishing for @{username}.",
+        }
+
+    # Lost a race with the worker — inspect the authoritative state
+    db.expire_all()
+    latest = db.query(PublishingQueue).filter(PublishingQueue.id == queue_id).first()
+    latest_status = latest.status if latest else "Unknown"
+    if latest_status in CANCELLED_STATUSES:
+        return {
+            "outcome": "already_cancelled",
+            "queue_id": queue_id,
+            "status": "Cancelled",
+            "message": f"Publishing for @{username} is already cancelled.",
+        }
+    if latest_status in SUCCESS_STATUSES:
+        return {
+            "outcome": "completed",
+            "queue_id": queue_id,
+            "status": "SUCCESS",
+            "message": f"Unable to cancel: @{username} has already been published on Instagram.",
+        }
+    return {
+        "outcome": "unable_to_cancel",
+        "queue_id": queue_id,
+        "status": latest_status,
+        "message": f"Unable to cancel: job for @{username} transitioned to {latest_status}.",
+    }
 
 
 def _claim_next_queue_item(
@@ -173,6 +345,10 @@ def _process_single_queue_item(queue_id: int) -> dict:
             })
             return {"outcome": "success", "queue_id": queue_id, "already_published": True}
 
+        if _is_cancelled(db, queue_id):
+            logger.info(f"[Worker] Queue ID {queue_id} cancelled before media download; aborting.")
+            return {"outcome": "cancelled", "queue_id": queue_id}
+
         broadcast_status(queue_id, {
             "status": "DOWNLOADING",
             "current_step": "Downloading",
@@ -231,34 +407,32 @@ def _process_single_queue_item(queue_id: int) -> dict:
 
         logger.info(f"[Media] Download successful for URL: {media_url}")
 
-        # Transition state to VALIDATING
-        queue_item.status = "VALIDATING"
-        queue_item.current_step = "Validating"
-        queue_item.progress_percent = 30
-        queue_item.elapsed_time = int(time.time() - start_time)
-        db.commit()
+        # Transition state to VALIDATING (abort if cancelled)
+        elapsed_val = int(time.time() - start_time)
+        if not _transition_if_not_cancelled(db, queue_id, "VALIDATING", "Validating", 30, elapsed_val):
+            logger.info(f"[Worker] Queue ID {queue_id} cancelled before VALIDATING; aborting.")
+            return {"outcome": "cancelled", "queue_id": queue_id}
 
         broadcast_status(queue_id, {
             "status": "VALIDATING",
             "current_step": "Validating",
             "progress_percent": 30,
-            "elapsed_time": queue_item.elapsed_time,
+            "elapsed_time": elapsed_val,
         })
 
         is_reels = media_type == "REELS"
 
-        # 4. Transition state to CREATING_CONTAINER
-        queue_item.status = "CREATING_CONTAINER"
-        queue_item.current_step = "Creating Container"
-        queue_item.progress_percent = 50
-        queue_item.elapsed_time = int(time.time() - start_time)
-        db.commit()
+        # 4. Transition state to CREATING_CONTAINER (abort if cancelled)
+        elapsed_cc = int(time.time() - start_time)
+        if not _transition_if_not_cancelled(db, queue_id, "CREATING_CONTAINER", "Creating Container", 50, elapsed_cc):
+            logger.info(f"[Worker] Queue ID {queue_id} cancelled before CREATING_CONTAINER; aborting.")
+            return {"outcome": "cancelled", "queue_id": queue_id}
 
         broadcast_status(queue_id, {
             "status": "CREATING_CONTAINER",
             "current_step": "Creating Container",
             "progress_percent": 50,
-            "elapsed_time": queue_item.elapsed_time,
+            "elapsed_time": elapsed_cc,
         })
 
         logger.info(f"[Instagram] Creating media container for @{username}")
@@ -274,18 +448,17 @@ def _process_single_queue_item(queue_id: int) -> dict:
         )
         logger.info(f"[Instagram] Container ID received for @{username}: {creation_id}")
 
-        # 5. Transition state to WAITING_CONTAINER
-        queue_item.status = "WAITING_CONTAINER"
-        queue_item.current_step = "Waiting Container"
-        queue_item.progress_percent = 70
-        queue_item.elapsed_time = int(time.time() - start_time)
-        db.commit()
+        # 5. Transition state to WAITING_CONTAINER (abort if cancelled)
+        elapsed_wc = int(time.time() - start_time)
+        if not _transition_if_not_cancelled(db, queue_id, "WAITING_CONTAINER", "Waiting Container", 70, elapsed_wc):
+            logger.info(f"[Worker] Queue ID {queue_id} cancelled before WAITING_CONTAINER; aborting publish.")
+            return {"outcome": "cancelled", "queue_id": queue_id}
 
         broadcast_status(queue_id, {
             "status": "WAITING_CONTAINER",
             "current_step": "Waiting Container",
             "progress_percent": 70,
-            "elapsed_time": queue_item.elapsed_time,
+            "elapsed_time": elapsed_wc,
         })
 
         logger.info(f"[Instagram] Waiting for processing for @{username}")
@@ -297,19 +470,21 @@ def _process_single_queue_item(queue_id: int) -> dict:
             retry_count=current_retry_count,
         )
 
-        # 6. Transition state to PUBLISHING
-        queue_item.status = "PUBLISHING"
-        queue_item.current_step = "Publishing"
-        queue_item.progress_percent = 90
-        queue_item.elapsed_time = int(time.time() - start_time)
-        db.commit()
+        # 6. Atomically transition to PUBLISHING; abort if cancelled right before media_publish
+        elapsed_pub = int(time.time() - start_time)
+        if not _transition_if_not_cancelled(db, queue_id, "PUBLISHING", "Publishing", 90, elapsed_pub):
+            logger.info(f"[Worker] Queue ID {queue_id} cancelled before PUBLISHING; media_publish skipped.")
+            return {"outcome": "cancelled", "queue_id": queue_id}
 
         broadcast_status(queue_id, {
             "status": "PUBLISHING",
             "current_step": "Publishing",
             "progress_percent": 90,
-            "elapsed_time": queue_item.elapsed_time,
+            "elapsed_time": elapsed_pub,
         })
+
+        db.expire_all()
+        queue_item = db.query(PublishingQueue).filter(PublishingQueue.id == queue_id).first()
 
         logger.info(f"[Instagram] Publishing media for @{username}")
         published_media_id = InstagramClient.publish_media_container(
@@ -407,6 +582,8 @@ def _process_single_queue_item(queue_id: int) -> dict:
         queue_item = db.query(PublishingQueue).filter(PublishingQueue.id == queue_id).first()
         if not queue_item:
             return {"outcome": "failed", "queue_id": queue_id}
+        if queue_item.status in CANCELLED_STATUSES:
+            return {"outcome": "cancelled", "queue_id": queue_id}
 
         queue_item.elapsed_time = elapsed
         is_transient = e.status_code in TRANSIENT_HTTP_STATUSES or e.status_code is None
@@ -465,6 +642,8 @@ def _process_single_queue_item(queue_id: int) -> dict:
 
         elapsed = int(time.time() - start_time)
         queue_item = db.query(PublishingQueue).filter(PublishingQueue.id == queue_id).first()
+        if queue_item and queue_item.status in CANCELLED_STATUSES:
+            return {"outcome": "cancelled", "queue_id": queue_id}
         if queue_item:
             queue_item.status = "FAILED"
             queue_item.current_step = f"Failed: {err_detail}"
@@ -518,6 +697,7 @@ def process_queue_task(self, queue_id: Optional[int] = None):
     succeeded: List[int] = []
     failed: List[int] = []
     retrying: List[int] = []
+    cancelled: List[int] = []
     # Map of queue_id -> ready_at monotonic timestamp for in-process transient retries
     deferred_retries: Dict[int, float] = {}
 
@@ -538,6 +718,8 @@ def process_queue_task(self, queue_id: Optional[int] = None):
             succeeded.append(int(claimed.id))
         elif outcome == "failed":
             failed.append(int(claimed.id))
+        elif outcome == "cancelled":
+            cancelled.append(int(claimed.id))
         elif outcome == "retry":
             retrying.append(int(claimed.id))
             delay = int(result.get("retry_delay", 2))
@@ -562,6 +744,7 @@ def process_queue_task(self, queue_id: Optional[int] = None):
             "succeeded": succeeded,
             "failed": failed,
             "retrying": retrying,
+            "cancelled": cancelled,
         }
 
     # Drain mode: process every claimable job in FIFO order so no account is left stuck in QUEUED
@@ -597,6 +780,8 @@ def process_queue_task(self, queue_id: Optional[int] = None):
             succeeded.append(claimed_id)
         elif outcome == "failed":
             failed.append(claimed_id)
+        elif outcome == "cancelled":
+            cancelled.append(claimed_id)
         elif outcome == "retry":
             retrying.append(claimed_id)
             delay = int(result.get("retry_delay", 2))
@@ -622,4 +807,5 @@ def process_queue_task(self, queue_id: Optional[int] = None):
         "succeeded": succeeded,
         "failed": failed,
         "retrying": retrying,
+        "cancelled": cancelled,
     }
