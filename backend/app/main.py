@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.security import OAuth2PasswordBearer
 from fastapi.responses import RedirectResponse, JSONResponse
-from sqlalchemy import text
+from sqlalchemy import or_, text
 from sqlalchemy.orm import Session
 
 from .config import settings
@@ -123,43 +123,37 @@ async def redis_listener():
             pass
         await asyncio.sleep(0.5)
 
-@app.on_event("startup")
-def startup_db_setup():
-    print(f"Backend Broker:\n{settings.REDIS_URL}")
-    if settings.DATABASE_URL.startswith("sqlite"):
-        logger.warning(
-            "\n"
-            "====================================================================================\n"
-            "⚠️  WARNING: SQLite database configured in config / environment URL!\n"
-            "   SQLite database file is EPHEMERAL inside Docker/Render container filesystems.\n"
-            "   All user profiles, settings, and linked accounts WILL BE LOST on container rebuilds,\n"
-            "   server restarts, deployments, or migrations.\n"
-            "   Please configure a persistent PostgreSQL DATABASE_URL for production deployment.\n"
-            "====================================================================================\n"
-        )
-    Base.metadata.create_all(bind=engine)
-    from sqlalchemy import text
-    db_alter = SessionLocal()
-    try:
-        db_alter.execute(text("ALTER TABLE instagram_accounts ADD COLUMN group_name VARCHAR(255) DEFAULT 'Default';"))
-        db_alter.commit()
-    except Exception as e:
-        db_alter.rollback()
-        err_msg = str(e).lower()
-        if "duplicate column" not in err_msg and "already exists" not in err_msg:
-            print(f"Alter table warning: {e}")
-    try:
-        db_alter.execute(text("ALTER TABLE instagram_accounts ADD COLUMN group_id INTEGER;"))
-        db_alter.commit()
-    except Exception as e:
-        db_alter.rollback()
-        err_msg = str(e).lower()
-        if "duplicate column" not in err_msg and "already exists" not in err_msg:
-            print(f"Alter table group_id warning: {e}")
-    finally:
-        db_alter.close()
+def run_startup_schema_migrations(target_engine=None, session_factory=None):
+    """
+    Safely apply additive schema migrations and seed the default Super Admin
+    without dropping, resetting, or overwriting existing account records.
+    """
+    active_engine = target_engine or engine
+    active_session_factory = session_factory or SessionLocal
+    is_sqlite = active_engine.dialect.name == "sqlite"
+    bool_false = "0" if is_sqlite else "FALSE"
+    bool_true = "1" if is_sqlite else "TRUE"
 
-    # Alter table instagram_accounts to add ownership columns
+    Base.metadata.create_all(bind=active_engine)
+
+    def _add_column_if_missing(table_name: str, col_name: str, col_type: str):
+        db_alter = active_session_factory()
+        try:
+            db_alter.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_type};"))
+            db_alter.commit()
+            logger.info(f"[Startup Migration] Added column {table_name}.{col_name}")
+        except Exception as e:
+            db_alter.rollback()
+            err_msg = str(e).lower()
+            if "duplicate column" not in err_msg and "already exists" not in err_msg:
+                logger.warning(f"[Startup Migration] Could not add {table_name}.{col_name}: {e}")
+        finally:
+            db_alter.close()
+
+    _add_column_if_missing("instagram_accounts", "group_name", "VARCHAR(255) DEFAULT 'Default'")
+    _add_column_if_missing("instagram_accounts", "group_id", "INTEGER")
+
+    # Alter table instagram_accounts to add ownership & soft-delete columns
     new_acc_cols = [
         ("owner_id", "INTEGER"),
         ("owner_name", "VARCHAR(255)"),
@@ -169,26 +163,31 @@ def startup_db_setup():
         ("updated_by", "VARCHAR(255)"),
         ("last_modified_by", "VARCHAR(255)"),
         ("last_modified_at", "TIMESTAMP"),
-        ("is_deleted", "BOOLEAN DEFAULT 0"),
+        ("is_deleted", f"BOOLEAN DEFAULT {bool_false}"),
         ("deleted_at", "TIMESTAMP"),
         ("deleted_by", "INTEGER"),
         ("deletion_reason", "VARCHAR(500)")
     ]
     for col_name, col_type in new_acc_cols:
-        db_alter = SessionLocal()
-        try:
-            db_alter.execute(text(f"ALTER TABLE instagram_accounts ADD COLUMN {col_name} {col_type};"))
-            db_alter.commit()
-        except Exception as e:
-            db_alter.rollback()
-            err_msg = str(e).lower()
-            if "duplicate column" not in err_msg and "already exists" not in err_msg:
-                print(f"Alter table instagram_accounts {col_name} warning: {e}")
-        finally:
-            db_alter.close()
+        _add_column_if_missing("instagram_accounts", col_name, col_type)
+
+    # Backfill NULL soft-delete flags so legacy rows are never hidden
+    db_alter = active_session_factory()
+    try:
+        db_alter.execute(text(f"""
+            UPDATE instagram_accounts
+            SET is_deleted = {bool_false}
+            WHERE is_deleted IS NULL;
+        """))
+        db_alter.commit()
+    except Exception as e:
+        db_alter.rollback()
+        logger.warning(f"[Startup Migration] Backfill instagram_accounts.is_deleted error: {e}")
+    finally:
+        db_alter.close()
 
     # Backfill ownership fields for existing profiles
-    db_alter = SessionLocal()
+    db_alter = active_session_factory()
     try:
         db_alter.execute(text("""
             UPDATE instagram_accounts 
@@ -202,11 +201,11 @@ def startup_db_setup():
         db_alter.commit()
     except Exception as e:
         db_alter.rollback()
-        print(f"Migrate ownership error: {e}")
+        logger.warning(f"[Startup Migration] Migrate ownership error: {e}")
     finally:
         db_alter.close()
 
-    # Alter table users to add status columns
+    # Alter table users to add status & soft-delete columns
     new_user_cols = [
         ("approval_status", "VARCHAR(255) DEFAULT 'Pending'"),
         ("approved_by", "INTEGER"),
@@ -217,29 +216,41 @@ def startup_db_setup():
         ("disabled_at", "TIMESTAMP"),
         ("suspended_at", "TIMESTAMP"),
         ("last_login", "TIMESTAMP"),
-        ("is_active", "BOOLEAN DEFAULT 1"),
-        ("is_deleted", "BOOLEAN DEFAULT 0"),
+        ("is_active", f"BOOLEAN DEFAULT {bool_true}"),
+        ("is_deleted", f"BOOLEAN DEFAULT {bool_false}"),
         ("deleted_at", "TIMESTAMP"),
         ("deleted_by", "INTEGER"),
         ("deletion_reason", "VARCHAR(500)")
     ]
     for col_name, col_type in new_user_cols:
-        db_alter = SessionLocal()
-        try:
-            db_alter.execute(text(f"ALTER TABLE users ADD COLUMN {col_name} {col_type};"))
-            db_alter.commit()
-        except Exception as e:
-            db_alter.rollback()
-            err_msg = str(e).lower()
-            if "duplicate column" not in err_msg and "already exists" not in err_msg:
-                print(f"Alter table users {col_name} warning: {e}")
-        finally:
-            db_alter.close()
+        _add_column_if_missing("users", col_name, col_type)
 
-    db = SessionLocal()
+    # Backfill NULL boolean flags on legacy user rows
+    db_alter = active_session_factory()
+    try:
+        db_alter.execute(text(f"""
+            UPDATE users
+            SET is_deleted = {bool_false}
+            WHERE is_deleted IS NULL;
+        """))
+        db_alter.execute(text(f"""
+            UPDATE users
+            SET is_active = {bool_true}
+            WHERE is_active IS NULL;
+        """))
+        db_alter.commit()
+    except Exception as e:
+        db_alter.rollback()
+        logger.warning(f"[Startup Migration] Backfill users flags error: {e}")
+    finally:
+        db_alter.close()
+
+    db = active_session_factory()
     try:
         super_admin_email = "admin@thenexrevo.com"
-        admin = db.query(User).filter(User.email == super_admin_email).first()
+        admin = db.query(User).filter(
+            or_(User.email == super_admin_email, User.username == "admin")
+        ).first()
         if not admin:
             admin_user = User(
                 full_name="Super Admin",
@@ -263,8 +274,27 @@ def startup_db_setup():
                 description="Database initialized. Super Admin seeded successfully."
             ))
             db.commit()
+    except Exception as e:
+        db.rollback()
+        logger.warning(f"[Startup Migration] Super Admin seed check warning: {e}")
     finally:
         db.close()
+
+@app.on_event("startup")
+def startup_db_setup():
+    print(f"Backend Broker:\n{settings.REDIS_URL}")
+    if settings.DATABASE_URL.startswith("sqlite"):
+        logger.warning(
+            "\n"
+            "====================================================================================\n"
+            "⚠️  WARNING: SQLite database configured in config / environment URL!\n"
+            "   SQLite database file is EPHEMERAL inside Docker/Render container filesystems.\n"
+            "   All user profiles, settings, and linked accounts WILL BE LOST on container rebuilds,\n"
+            "   server restarts, deployments, or migrations.\n"
+            "   Please configure a persistent PostgreSQL DATABASE_URL for production deployment.\n"
+            "====================================================================================\n"
+        )
+    run_startup_schema_migrations()
     
     # Run async Redis listener task
     asyncio.create_task(redis_listener())
@@ -301,7 +331,7 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
     if not db_token:
         raise credentials_exception
 
-    if getattr(user, 'is_deleted', False) or user.status in ["Deactivated", "Soft Deleted"] or not user.is_active:
+    if getattr(user, 'is_deleted', False) or user.status in ["Deactivated", "Soft Deleted"] or user.is_active is False:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Your account has been deleted or deactivated. Please contact an administrator."
@@ -966,7 +996,9 @@ def get_accounts(
     now = datetime.utcnow()
     query = db.query(InstagramAccount)
     if not include_deleted:
-        query = query.filter(InstagramAccount.is_deleted == False)
+        query = query.filter(
+            or_(InstagramAccount.is_deleted == False, InstagramAccount.is_deleted.is_(None))
+        )
     
     accounts = query.all()
     logger.info(f"[Account Fetch] User {current_user.username} fetching accounts (include_deleted={include_deleted}). Found {len(accounts)} accounts in DB.")
@@ -1007,7 +1039,7 @@ def get_accounts(
             "owner_name": acc.owner_name or (acc.user.full_name if acc.user else "System"),
             "linked_by": acc.linked_by,
             "linked_at": acc.linked_at,
-            "is_deleted": acc.is_deleted,
+            "is_deleted": bool(acc.is_deleted),
             "deleted_at": acc.deleted_at,
             "deleted_by": acc.deleted_by,
             "deletion_reason": acc.deletion_reason,

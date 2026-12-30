@@ -144,8 +144,15 @@ export default function Accounts() {
   // TOKEN STATUS HELPER
   // Determines display status from DB token_expiry without calling Instagram API
   // -----------------------------------------------------------------------
+  const isTokenExpired = (acc: InstagramAccount) => {
+    if (acc.status === 'Token Expired' || acc.status === 'Expired') return true;
+    if (!acc.token_expiry) return false;
+    const expiry = new Date(acc.token_expiry);
+    return !Number.isNaN(expiry.getTime()) && expiry.getTime() <= Date.now();
+  };
+
   const getTokenStatusBadge = (acc: InstagramAccount) => {
-    if (acc.status === 'Token Expired') {
+    if (isTokenExpired(acc)) {
       return (
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-500/10 border border-red-500/20 text-red-400 text-[10px] font-bold">
           <WifiOff size={9} /> Token Expired
@@ -162,13 +169,6 @@ export default function Accounts() {
     const now = new Date();
     const expiry = new Date(acc.token_expiry);
     const diffDays = Math.ceil((expiry.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
-    if (diffDays <= 0) {
-      return (
-        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-500/10 border border-red-500/20 text-red-400 text-[10px] font-bold">
-          <WifiOff size={9} /> Token Expired
-        </span>
-      );
-    }
     if (diffDays <= 7) {
       return (
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/10 border border-amber-500/20 text-amber-400 text-[10px] font-bold">
@@ -1343,17 +1343,22 @@ export default function Accounts() {
                                         <span className="text-slate-500">Status:</span>
                                         <div className="flex items-center gap-1.5">
                                           {getTokenStatusBadge(acc)}
-                                          {acc.status === 'Token Expired' && (
+                                          {isTokenExpired(acc) && checkPermission(acc) && (
                                             <button
                                               onClick={() => handleOpenEditDialog(acc)}
-                                              className="text-[9px] text-amber-400 hover:text-amber-300 underline cursor-pointer"
-                                              title="Update token to reconnect"
+                                              className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-[10px] font-bold text-amber-400 hover:bg-amber-500/25 hover:text-amber-300 cursor-pointer transition-colors"
+                                              title="Update token to reconnect this saved profile"
                                             >
                                               Reconnect
                                             </button>
                                           )}
                                         </div>
                                       </div>
+                                      {isTokenExpired(acc) && (
+                                        <p className="text-[10px] text-amber-400/90 pt-1">
+                                          Profile details and publishing history are preserved. Reconnect with a fresh token to resume publishing.
+                                        </p>
+                                      )}
                                     </div>
 
                                     {/* Move options selector */}
