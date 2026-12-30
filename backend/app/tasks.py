@@ -11,7 +11,7 @@ from typing import Optional, Dict, List, Set, cast
 from .celery_app import celery_app
 from .database import SessionLocal
 from .models import PublishingQueue, Post, InstagramAccount, PublishingHistory, PublishingLog, AuditLog
-from .instagram import InstagramClient, InstagramAPIError
+from .instagram import InstagramClient, InstagramAPIError, PublishingCancelledError
 from .security import decrypt_token
 from .config import settings
 
@@ -77,9 +77,16 @@ def broadcast_status(queue_id: int, payload: dict):
 
 
 def _is_cancelled(db, queue_id: int) -> bool:
-    """Check the persisted queue status directly so worker steps respect cancellations immediately."""
-    row = db.query(PublishingQueue.status).filter(PublishingQueue.id == queue_id).first()
-    return bool(row and row[0] in CANCELLED_STATUSES)
+    """
+    Check the committed queue status via a fresh short-lived session so a worker
+    already holding a job always observes cancellation requests immediately.
+    """
+    check_db = SessionLocal()
+    try:
+        row = check_db.query(PublishingQueue.status).filter(PublishingQueue.id == queue_id).first()
+        return bool(row and row[0] in CANCELLED_STATUSES)
+    finally:
+        check_db.close()
 
 
 def _transition_if_not_cancelled(
@@ -468,6 +475,7 @@ def _process_single_queue_item(queue_id: int) -> dict:
             username=username,
             queue_id=queue_id,
             retry_count=current_retry_count,
+            should_cancel=lambda: _is_cancelled(db, queue_id),
         )
 
         # 6. Atomically transition to PUBLISHING; abort if cancelled right before media_publish
@@ -554,8 +562,16 @@ def _process_single_queue_item(queue_id: int) -> dict:
         logger.info(f"[Completed] Queue ID {queue_id} (@{username})")
         return {"outcome": "success", "queue_id": queue_id, "media_id": published_media_id}
 
+    except PublishingCancelledError:
+        db.rollback()
+        logger.info(f"[Worker] Queue ID {queue_id} (@{username}) cancelled during processing; aborting cleanly.")
+        return {"outcome": "cancelled", "queue_id": queue_id}
+
     except InstagramAPIError as e:
         db.rollback()
+        if _is_cancelled(db, queue_id):
+            logger.info(f"[Worker] Queue ID {queue_id} (@{username}) was cancelled during Meta call; skipping error/retry.")
+            return {"outcome": "cancelled", "queue_id": queue_id}
         tb = traceback.format_exc()
         logger.error(f"[Worker] Instagram Graph API exception for queue #{queue_id} (@{username}): {str(e)}\n{tb}")
 
@@ -627,6 +643,9 @@ def _process_single_queue_item(queue_id: int) -> dict:
 
     except Exception as general_err:
         db.rollback()
+        if _is_cancelled(db, queue_id):
+            logger.info(f"[Worker] Queue ID {queue_id} (@{username}) was cancelled during execution; skipping failure log.")
+            return {"outcome": "cancelled", "queue_id": queue_id}
         err_detail = str(general_err) or type(general_err).__name__
         tb = traceback.format_exc()
         logger.error(f"[Worker] General exception for queue #{queue_id} (@{username}): {err_detail}\n{tb}")

@@ -11,6 +11,11 @@ from .models import PublishingLog, AuditLog
 
 logger = logging.getLogger("instagram_client")
 
+class PublishingCancelledError(Exception):
+    """Raised when a publishing job is cancelled while a worker is processing it."""
+    pass
+
+
 class InstagramAPIError(Exception):
     """Custom exception for Instagram Graph API failures."""
     def __init__(self, message, status_code=None, fb_error_code=None, error_subcode=None, fbtrace_id=None, raw_response=None):
@@ -407,19 +412,37 @@ class InstagramClient:
             raise InstagramAPIError(f"Network error checking container status: {str(e)}")
 
     @classmethod
-    def wait_for_container_processing(cls, container_id: str, access_token: str, timeout: int = 60, interval: int = 2, username: str = None, queue_id: int = None, retry_count: int = 0):
+    def wait_for_container_processing(
+        cls,
+        container_id: str,
+        access_token: str,
+        timeout: int = 60,
+        interval: int = 2,
+        username: str = None,
+        queue_id: int = None,
+        retry_count: int = 0,
+        should_cancel=None,
+    ):
+        def _abort_if_cancelled():
+            if callable(should_cancel) and should_cancel():
+                raise PublishingCancelledError(f"Job cancelled while waiting for container {container_id}.")
+
         if cls.is_mock_token(access_token):
+            _abort_if_cancelled()
             time.sleep(1)
+            _abort_if_cancelled()
             return
 
         elapsed = 0
         url = f"{cls.BASE_URL}/{container_id}"
         while elapsed < timeout:
+            _abort_if_cancelled()
             status_info = cls.check_container_status(container_id, access_token, username=username, queue_id=queue_id, retry_count=retry_count)
             status_code = status_info.get("status_code")
             logger.info(f"Media container {container_id} status: {status_code}")
 
             if status_code in ["FINISHED", "PUBLISHED"]:
+                _abort_if_cancelled()
                 return
             elif status_code in ["ERROR", "EXPIRED"]:
                 error_msg = f"Container status returned {status_code}."
@@ -435,9 +458,6 @@ class InstagramClient:
                 except Exception:
                     pass
                 raise InstagramAPIError(f"Media container processing failed: {error_msg}")
-
-            time.sleep(interval)
-            elapsed += interval
 
             time.sleep(interval)
             elapsed += interval

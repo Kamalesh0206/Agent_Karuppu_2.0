@@ -302,6 +302,71 @@ class CancelPublishingTests(unittest.TestCase):
         self.assertEqual(r_admin.status_code, 200)
         self.assertEqual(r_admin.json()["outcome"], "cancelled")
 
+    def test_worker_already_holding_job_aborts_immediately_during_container_polling(self):
+        """A worker already polling Meta inside wait_for_container_processing stops on the next poll when cancelled."""
+        from app.models import PublishingLog
+
+        _, jobs = self._create_campaign(self.owner, [self.accounts[0]])
+        job = jobs[0]
+        poll_count = 0
+
+        def fake_check_status(container_id, access_token, **kwargs):
+            nonlocal poll_count
+            poll_count += 1
+            if poll_count == 1:
+                # Simulate user confirming cancel while worker is holding the job
+                s = self.TestingSessionLocal()
+                try:
+                    tasks.cancel_queue_item(s, job.id, self.owner.id, self.owner.username)
+                finally:
+                    s.close()
+            return {"status_code": "IN_PROGRESS"}
+
+        with patch.object(tasks, "broadcast_status"), \
+             patch("requests.get", return_value=FakeResponse()), \
+             patch.object(tasks.InstagramClient, "create_media_container", return_value="c_hold"), \
+             patch.object(tasks.InstagramClient, "check_container_status", side_effect=fake_check_status), \
+             patch.object(tasks.InstagramClient, "publish_media_container") as mock_publish, \
+             patch("app.instagram.time.sleep") as mock_sleep:
+            result = tasks.process_queue_task.run(queue_id=job.id)
+
+        self.assertEqual(poll_count, 1)
+        mock_sleep.assert_called_once()  # Not doubled
+        mock_publish.assert_not_called()
+        self.assertEqual(result["cancelled"], [job.id])
+        self.db.expire_all()
+        self.assertEqual(self.db.query(PublishingQueue).get(job.id).status, "Cancelled")
+        self.assertEqual(self.db.query(PublishingLog).filter(PublishingLog.queue_id == job.id).count(), 0)
+        self.assertEqual(self.db.query(PublishingHistory).count(), 0)
+
+    def test_cancel_during_media_download_failure_does_not_mark_failed(self):
+        """If media download errors after the user cancelled, job stays Cancelled with no bogus failure log."""
+        from app.models import PublishingLog
+
+        _, jobs = self._create_campaign(self.owner, [self.accounts[0]])
+        job = jobs[0]
+
+        def cancel_then_timeout(*args, **kwargs):
+            s = self.TestingSessionLocal()
+            try:
+                tasks.cancel_queue_item(s, job.id, self.owner.id, self.owner.username)
+            finally:
+                s.close()
+            raise TimeoutError("media download timed out")
+
+        with patch.object(tasks, "broadcast_status"), \
+             patch("requests.get", side_effect=cancel_then_timeout), \
+             patch.object(tasks.InstagramClient, "create_media_container") as mock_create, \
+             patch.object(tasks.InstagramClient, "publish_media_container") as mock_publish:
+            result = tasks.process_queue_task.run(queue_id=job.id)
+
+        mock_create.assert_not_called()
+        mock_publish.assert_not_called()
+        self.assertEqual(result["cancelled"], [job.id])
+        self.db.expire_all()
+        self.assertEqual(self.db.query(PublishingQueue).get(job.id).status, "Cancelled")
+        self.assertEqual(self.db.query(PublishingLog).filter(PublishingLog.queue_id == job.id).count(), 0)
+
     @classmethod
     def tearDownClass(cls):
         cls.engine.dispose()

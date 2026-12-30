@@ -132,6 +132,7 @@ export default function PublishingStatusPanel({ onQueueUpdated }: PublishingStat
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const socketRef = useRef<WebSocket | null>(null);
+  const fetchSeqRef = useRef(0);
 
   const toggleCollapse = () => {
     setIsCollapsed(prev => {
@@ -147,6 +148,7 @@ export default function PublishingStatusPanel({ onQueueUpdated }: PublishingStat
 
   // Fetch status, queue, logs, and history from backend API
   const fetchData = async () => {
+    const reqSeq = ++fetchSeqRef.current;
     try {
       const token = localStorage.getItem("token");
       if (!token) return;
@@ -157,21 +159,27 @@ export default function PublishingStatusPanel({ onQueueUpdated }: PublishingStat
         axios.get(`${API_URL}/publish/history`, { headers: { Authorization: `Bearer ${token}` } }).catch(() => ({ data: [] }))
       ]);
 
-    // Keep selected modal item synced with latest polled data
-    setQueueItems(statusRes.data || []);
-    setSelectedDetailItem(prev => {
-      if (!prev) return null;
-      const updated = (statusRes.data || []).find((item: QueueItem) => item.id === prev.id);
-      return updated || prev;
-    });
-    setErrorLogs(errorRes.data || []);
+      // Ignore stale responses that resolved after a newer fetch (e.g. post-cancel refresh)
+      if (reqSeq !== fetchSeqRef.current) return;
+
+      const latestItems: QueueItem[] = statusRes.data || [];
+      setQueueItems(latestItems);
+      setSelectedDetailItem(prev => {
+        if (!prev) return null;
+        const updated = latestItems.find((item: QueueItem) => item.id === prev.id);
+        return updated || prev;
+      });
+      setErrorLogs(errorRes.data || []);
       setHistoryItems(historyRes.data || []);
       setError(null);
     } catch (err: any) {
+      if (reqSeq !== fetchSeqRef.current) return;
       console.error("[PublishingStatusPanel] Error fetching status data:", err);
       setError("Failed to load live publishing status. Reconnecting...");
     } finally {
-      setLoading(false);
+      if (reqSeq === fetchSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -311,6 +319,13 @@ export default function PublishingStatusPanel({ onQueueUpdated }: PublishingStat
           headers: { Authorization: `Bearer ${token}` }
         });
         const outcome = res.data?.outcome;
+        const confirmedStatus = res.data?.status || 'Cancelled';
+        // Immediately reflect confirmed backend status before follow-up refresh completes
+        setQueueItems(prev => prev.map(item =>
+          item.id === target.id
+            ? { ...item, status: confirmedStatus, current_step: outcome === 'already_cancelled' ? item.current_step : 'Cancelled by user' }
+            : item
+        ));
         setActionFeedback({
           type: outcome === 'already_cancelled' ? 'warning' : 'success',
           text: res.data?.message || `Cancelled publishing for @${target.account?.instagram_username || target.id}.`,
@@ -337,6 +352,22 @@ export default function PublishingStatusPanel({ onQueueUpdated }: PublishingStat
         headers: { Authorization: `Bearer ${token}` }
       });
       const data = res.data || {};
+      const cancelledSet = new Set<number>([
+        ...(data.cancelled_ids || []),
+        ...(data.already_cancelled_ids || []),
+      ]);
+      const completedSet = new Set<number>(data.completed_ids || []);
+      if (cancelledSet.size > 0 || completedSet.size > 0) {
+        setQueueItems(prev => prev.map(item => {
+          if (cancelledSet.has(item.id)) {
+            return { ...item, status: 'Cancelled', current_step: 'Cancelled by user' };
+          }
+          if (completedSet.has(item.id)) {
+            return { ...item, status: 'SUCCESS', current_step: 'Completed (already published)', progress_percent: 100 };
+          }
+          return item;
+        }));
+      }
       const hasWarnings =
         (data.unable_to_cancel?.length || 0) > 0 || (data.completed_ids?.length || 0) > 0;
       setActionFeedback({
