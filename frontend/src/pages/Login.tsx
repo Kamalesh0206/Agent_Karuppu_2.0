@@ -1,7 +1,18 @@
 import React, { useState } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import axios from 'axios';
-import { API_URL, setCustomApiUrl, isFrontendUrl, validateBackendHealth } from '../config.ts';
+import {
+  API_URL,
+  PRIMARY_BACKEND_URL,
+  PRIMARY_FRONTEND_URL,
+  classifyApiError,
+  getDefaultApiUrl,
+  hasCustomApiUrl,
+  isFrontendUrl,
+  normalizeApiUrl,
+  setCustomApiUrl,
+  validateBackendHealth
+} from '../config.ts';
 import { motion } from 'framer-motion';
 import BrandLogo from '../components/BrandLogo';
 
@@ -18,24 +29,40 @@ export default function Login() {
   const [healthTesting, setHealthTesting] = useState(false);
   const [healthResult, setHealthResult] = useState<string | null>(null);
 
+  const defaultApiUrl = getDefaultApiUrl();
+  const isCustomUrlActive = hasCustomApiUrl();
+
+  let normalizedInputUrl = '';
+  let inputUrlError = '';
+  try {
+    normalizedInputUrl = normalizeApiUrl(customUrlInput);
+  } catch (err: any) {
+    inputUrlError = err?.message || 'Invalid URL';
+  }
+  const hasUnsavedApiUrl =
+    Boolean(customUrlInput.trim()) && (Boolean(inputUrlError) || normalizedInputUrl !== API_URL);
+
   const handleTestAndSaveApi = async () => {
     setHealthTesting(true);
     setHealthResult(null);
-    let target = customUrlInput.trim().replace(/\/$/, '');
-    if (target && !target.startsWith('http://') && !target.startsWith('https://')) {
-      target = `https://${target}`;
-    }
 
-    const check = await validateBackendHealth(target);
+    const check = await validateBackendHealth(customUrlInput);
+    if (check.normalizedUrl) {
+      setCustomUrlInput(check.normalizedUrl);
+    }
     if (check.valid) {
       setHealthResult(`${check.message} Saving & Reloading...`);
       setTimeout(() => {
-        setCustomApiUrl(target);
-      }, 1200);
+        setCustomApiUrl(check.normalizedUrl);
+      }, 800);
     } else {
       setHealthResult(check.error || "❌ Backend server unavailable.");
     }
     setHealthTesting(false);
+  };
+
+  const handleResetApiUrl = () => {
+    setCustomApiUrl('');
   };
 
   React.useEffect(() => {
@@ -54,7 +81,7 @@ export default function Login() {
     }
 
     if (isFrontendUrl(API_URL)) {
-      setError("Incorrect API Server URL. You are pointing to the frontend static application instead of your FastAPI backend server (https://thenexrevo.com). Please verify your backend server URL below.");
+      setError(`Incorrect API Server URL. ${API_URL} points to the frontend static application instead of your FastAPI backend server (${PRIMARY_BACKEND_URL}). Please configure your backend server URL below.`);
       setShowApiConfig(true);
       return;
     }
@@ -73,7 +100,7 @@ export default function Login() {
 
     for (const endpoint of loginEndpoints) {
       try {
-        console.log(`[Auth Login] Initiating POST request to ${endpoint}`, { username });
+        console.log(`[Auth Login] Initiating POST request to ${endpoint}`);
         const res = await axios.post(endpoint, {
           username: username.trim(),
           password
@@ -98,7 +125,7 @@ export default function Login() {
     }
 
     if (response && response.data) {
-      console.log("[Auth Login] Login successful:", response.data);
+      console.log("[Auth Login] Login successful.");
       const { access_token, role, status } = response.data;
       localStorage.setItem("token", access_token);
       localStorage.setItem("username", username.trim());
@@ -108,36 +135,35 @@ export default function Login() {
       navigate("/");
     } else {
       const err = lastErr || {};
-      console.error("[Auth Login Error] Detailed diagnostic info:", {
+      const classified = classifyApiError(err, API_URL);
+      console.error("[Auth Login Error]", {
         url: `${API_URL}/login`,
         status: err.response?.status,
-        data: err.response?.data,
-        message: err.message,
+        kind: classified.kind,
         code: err.code
       });
 
       let msg = "Failed to log in. Please try again.";
       const status = err.response?.status;
       const detail = err.response?.data?.detail;
-      const isHtmlResponse = err.message === "HTML_RESPONSE_DETECTED" || 
-        (err.response && typeof err.response.data === 'string' && (err.response.data.includes('<!DOCTYPE') || err.response.data.includes('<html')));
 
-      if (isHtmlResponse) {
-        msg = "Incorrect API Server URL. You are pointing to the frontend static application instead of your FastAPI backend server (https://thenexrevo.com). Please enter your actual FastAPI backend server URL below.";
+      if (classified.kind === 'html_response') {
+        msg = classified.message;
         setShowApiConfig(true);
-      } else if (detail) {
+      } else if (typeof detail === 'string' && detail) {
         msg = detail;
       } else if (status === 401) {
         msg = "Invalid credentials. Please verify your username and password.";
       } else if (status === 403) {
         msg = "Account pending administrator approval or deactivated.";
-      } else if (status === 404) {
-        msg = `Authentication endpoint not found at ${API_URL}/login (404). Please verify your backend API URL below.`;
-        setShowApiConfig(true);
-      } else if (status === 500) {
-        msg = "Backend server or database error (500). Please contact administrator.";
-      } else if (!err.response) {
-        msg = `Backend API server is unavailable (${err.message || 'Server Unreachable'}). Unable to reach API at ${API_URL}. Please check your backend URL below.`;
+      } else if (
+        classified.kind === 'not_found' ||
+        classified.kind === 'rate_limit' ||
+        classified.kind === 'server_error' ||
+        classified.kind === 'timeout' ||
+        classified.kind === 'cors_or_network'
+      ) {
+        msg = `${classified.message} (Active API URL: ${API_URL})`;
         setShowApiConfig(true);
       }
 
@@ -184,17 +210,19 @@ export default function Login() {
 
         {showApiConfig && (
           <div className="mb-6 p-4 rounded-2xl bg-slate-950/90 border border-purple-500/30 space-y-3 relative shadow-2xl">
-            <div className="flex items-center justify-between text-xs font-bold text-slate-300">
+            <div className="flex items-center justify-between gap-2 text-xs font-bold text-slate-300 flex-wrap">
               <span>FastAPI Backend Server Target</span>
-              <span className="text-[10px] text-purple-400 font-mono">Current: {API_URL}</span>
+              <span className="text-[10px] text-purple-400 font-mono break-all">Active: {API_URL}</span>
             </div>
-            <p className="text-[11px] text-slate-400">Enter your actual FastAPI backend URL (e.g. Render, Railway, VPS, or Ngrok):</p>
+            <p className="text-[11px] text-slate-400">
+              Enter your FastAPI backend URL (default: <span className="font-mono text-slate-300">{defaultApiUrl}</span>; frontend is <span className="font-mono text-slate-300">{PRIMARY_FRONTEND_URL}</span>):
+            </p>
             <div className="flex gap-2">
               <input
                 type="text"
                 value={customUrlInput}
                 onChange={(e) => setCustomUrlInput(e.target.value)}
-                placeholder="https://thenexrevo.com or http://127.0.0.1:8000"
+                placeholder={`${PRIMARY_BACKEND_URL} or http://127.0.0.1:8000`}
                 className="flex-1 px-3 py-2 text-xs rounded-xl bg-slate-900 border border-slate-800 text-slate-200 outline-none focus:border-purple-500 font-mono"
               />
               <button
@@ -206,6 +234,20 @@ export default function Login() {
                 {healthTesting ? "Testing..." : "Test & Save"}
               </button>
             </div>
+            {hasUnsavedApiUrl && (
+              <p className="text-[11px] font-mono text-amber-400 leading-relaxed">
+                Unsaved URL in field — login requests still use {API_URL} until "Test & Save" succeeds.
+              </p>
+            )}
+            {isCustomUrlActive && (
+              <button
+                type="button"
+                onClick={handleResetApiUrl}
+                className="text-[11px] text-slate-400 hover:text-purple-300 underline font-semibold cursor-pointer"
+              >
+                Reset to default ({defaultApiUrl})
+              </button>
+            )}
             {healthResult && (
               <p className={`text-[11px] font-mono leading-relaxed ${healthResult.includes("✅") ? "text-green-400" : "text-red-400"}`}>
                 {healthResult}
