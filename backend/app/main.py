@@ -282,7 +282,10 @@ def run_startup_schema_migrations(target_engine=None, session_factory=None):
 
 @app.on_event("startup")
 def startup_db_setup():
-    print(f"Backend Broker:\n{settings.REDIS_URL}")
+    from urllib.parse import urlparse
+    parsed_redis = urlparse(settings.REDIS_URL)
+    masked_redis = f"{parsed_redis.scheme}://{parsed_redis.hostname}" if parsed_redis.hostname else "<configured>"
+    logger.info(f"Backend Broker: {masked_redis}")
     if settings.DATABASE_URL.startswith("sqlite"):
         logger.warning(
             "\n"
@@ -2104,6 +2107,13 @@ def retry_failed_publish_item(id: int, background_tasks: BackgroundTasks, db: Se
     else:
         background_tasks.add_task(process_queue_task, queue_id=int(item.id))
         worker_mode = "background"
+
+    create_audit_log(
+        db=db,
+        action="Publishing",
+        description=f"Manual retry enqueued for Queue ID {item.id} (Post ID {item.post_id}, Account ID {item.account_id}, mode={worker_mode}).",
+        user_id=current_user.id,
+    )
 
     return {"detail": "Retry enqueued successfully.", "queue_id": int(item.id), "worker_mode": worker_mode}
 

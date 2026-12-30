@@ -1,10 +1,20 @@
 import ssl
+from urllib.parse import urlparse
 from celery import Celery
 from celery.signals import worker_ready
 from .config import settings
 
-# Print broker URL during worker startup
-print(f"Worker Broker:\n{settings.REDIS_URL}")
+def _masked_broker_url(url: str) -> str:
+    try:
+        parsed = urlparse(url)
+        if parsed.hostname:
+            return f"{parsed.scheme}://{parsed.hostname}:{parsed.port or ''}{parsed.path}"
+    except Exception:
+        pass
+    return "<configured>"
+
+# Print masked broker host during worker startup (never log credentials)
+print(f"Worker Broker: {_masked_broker_url(settings.REDIS_URL)}")
 
 celery_app = Celery(
     "agent_karuppu",

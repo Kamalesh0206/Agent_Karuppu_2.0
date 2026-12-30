@@ -450,13 +450,14 @@ def _process_single_queue_item(queue_id: int) -> dict:
 
     except Exception as general_err:
         db.rollback()
+        err_detail = str(general_err) or type(general_err).__name__
         tb = traceback.format_exc()
-        logger.error(f"[Worker] General exception for queue #{queue_id} (@{username}): {str(general_err)}\n{tb}")
+        logger.error(f"[Worker] General exception for queue #{queue_id} (@{username}): {err_detail}\n{tb}")
 
         db.add(PublishingLog(
             queue_id=queue_id,
             http_status=500,
-            message=str(general_err),
+            message=err_detail,
             response=tb,
             retry_count=current_retry_count,
         ))
@@ -466,7 +467,7 @@ def _process_single_queue_item(queue_id: int) -> dict:
         queue_item = db.query(PublishingQueue).filter(PublishingQueue.id == queue_id).first()
         if queue_item:
             queue_item.status = "FAILED"
-            queue_item.current_step = f"Failed: {str(general_err)}"
+            queue_item.current_step = f"Failed: {err_detail}"
             queue_item.elapsed_time = elapsed
             db.commit()
 
@@ -475,16 +476,16 @@ def _process_single_queue_item(queue_id: int) -> dict:
                 "current_step": queue_item.current_step,
                 "progress_percent": queue_item.progress_percent,
                 "elapsed_time": elapsed,
-                "error_message": str(general_err),
+                "error_message": err_detail,
             })
 
         db.add(AuditLog(
             user_id=user_id,
             action="Failures",
-            description=f"Publishing runtime failure for @{username}: {str(general_err)}",
+            description=f"Publishing runtime failure for @{username}: {err_detail}",
         ))
         db.commit()
-        return {"outcome": "failed", "queue_id": queue_id, "error": str(general_err)}
+        return {"outcome": "failed", "queue_id": queue_id, "error": err_detail}
 
     finally:
         db.close()

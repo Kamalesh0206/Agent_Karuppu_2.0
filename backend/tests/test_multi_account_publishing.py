@@ -385,6 +385,125 @@ class MultiAccountPublishingTests(unittest.TestCase):
         self.assertIn("verification warning", updated.current_step)
         self.assertEqual(self.db.query(PublishingHistory).count(), 1)
 
+    def test_manual_retry_on_waiting_retrying_manual_trigger_job(self):
+        """
+        Reproduces the observed job state: Waiting, 0%, 'Retrying Manual Trigger', retry_count=0, empty logs.
+        Verifies manual retry picks up the job immediately when no Celery worker is running and records audit info.
+        """
+        from app.models import AuditLog
+
+        _, jobs = self._create_campaign_jobs([self.accounts[1]])
+        job = jobs[0]
+        job.status = "Waiting"
+        job.progress_percent = 0
+        job.current_step = "Retrying Manual Trigger"
+        job.retry_count = 0
+        self.db.commit()
+
+        with patch.object(worker_service.WorkerService, "get_status", return_value={"worker_running": False}), \
+             patch.object(tasks, "broadcast_status"), \
+             patch("requests.get", return_value=FakeResponse()), \
+             patch.object(tasks.InstagramClient, "create_media_container", return_value="c_wait_retry"), \
+             patch.object(tasks.InstagramClient, "wait_for_container_processing", return_value=None), \
+             patch.object(tasks.InstagramClient, "publish_media_container", return_value="m_wait_retry"), \
+             patch.object(tasks.InstagramClient, "verify_published_post", return_value=True), \
+             patch.object(tasks.process_queue_task, "apply_async", side_effect=AssertionError("Must not send to unconsumed Redis")):
+            resp = self.client.post(f"/publish/{job.id}/retry")
+
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json()["worker_mode"], "background")
+
+        self.db.expire_all()
+        updated = self.db.query(PublishingQueue).filter(PublishingQueue.id == job.id).first()
+        self.assertEqual(updated.status, "SUCCESS")
+        self.assertEqual(updated.current_step, "Completed")
+        self.assertEqual(self.db.query(PublishingHistory).count(), 1)
+
+        retry_audits = self.db.query(AuditLog).filter(AuditLog.description.like(f"%Queue ID {job.id}%")).all()
+        self.assertEqual(len(retry_audits), 1)
+        self.assertIn("mode=background", retry_audits[0].description)
+
+    def test_manual_retry_when_celery_apply_async_fails_falls_back_in_process(self):
+        """If Celery dispatch raises an error on retry, the job must still run in-process."""
+        _, jobs = self._create_campaign_jobs([self.accounts[1]])
+        job = jobs[0]
+        job.status = "Waiting"
+        job.current_step = "Retrying Manual Trigger"
+        self.db.commit()
+
+        with patch.object(worker_service.WorkerService, "get_status", return_value={"worker_running": True}), \
+             patch.object(tasks.process_queue_task, "apply_async", side_effect=RuntimeError("broker down")), \
+             patch.object(tasks, "broadcast_status"), \
+             patch("requests.get", return_value=FakeResponse()), \
+             patch.object(tasks.InstagramClient, "create_media_container", return_value="c_fb"), \
+             patch.object(tasks.InstagramClient, "wait_for_container_processing", return_value=None), \
+             patch.object(tasks.InstagramClient, "publish_media_container", return_value="m_fb"), \
+             patch.object(tasks.InstagramClient, "verify_published_post", return_value=True):
+            resp = self.client.post(f"/publish/{job.id}/retry")
+
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json()["worker_mode"], "background")
+
+        self.db.expire_all()
+        updated = self.db.query(PublishingQueue).filter(PublishingQueue.id == job.id).first()
+        self.assertEqual(updated.status, "SUCCESS")
+
+    def test_manual_retry_surfaces_invalid_token_decrypt_error(self):
+        """Exceptions with empty str() like Fernet InvalidToken must still write clear FAILED state and log."""
+        from cryptography.fernet import InvalidToken
+
+        _, jobs = self._create_campaign_jobs([self.accounts[1]])
+        job = jobs[0]
+        job.status = "Waiting"
+        job.current_step = "Retrying Manual Trigger"
+        self.db.commit()
+
+        with patch.object(worker_service.WorkerService, "get_status", return_value={"worker_running": False}), \
+             patch.object(tasks, "broadcast_status"), \
+             patch.object(tasks, "decrypt_token", side_effect=InvalidToken()):
+            resp = self.client.post(f"/publish/{job.id}/retry")
+
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.db.expire_all()
+        updated = self.db.query(PublishingQueue).filter(PublishingQueue.id == job.id).first()
+        self.assertEqual(updated.status, "FAILED")
+        self.assertIn("InvalidToken", updated.current_step)
+
+        logs = self.db.query(PublishingLog).filter(PublishingLog.queue_id == job.id).all()
+        self.assertEqual(len(logs), 1)
+        self.assertEqual(logs[0].message, "InvalidToken")
+
+    def test_container_error_queries_status_field_not_error_message(self):
+        """wait_for_container_processing must query status,status_code rather than nonexistent error_message."""
+        captured_params = []
+
+        class MockGetResponse:
+            status_code = 200
+
+            def json(self):
+                return {"status_code": "ERROR", "status": "Error: Invalid image aspect ratio"}
+
+        def fake_session_get(url, params=None, timeout=None):
+            captured_params.append(params)
+            return MockGetResponse()
+
+        mock_session = MagicMock()
+        mock_session.get.side_effect = fake_session_get
+
+        with patch.object(tasks.InstagramClient, "check_container_status", return_value={"status_code": "ERROR"}), \
+             patch.object(tasks.InstagramClient, "_requests_retry_session", return_value=mock_session):
+            with self.assertRaises(InstagramAPIError) as ctx:
+                tasks.InstagramClient.wait_for_container_processing(
+                    container_id="c_err_1",
+                    access_token="real_secret_token_value",
+                    timeout=5,
+                    interval=1,
+                )
+
+        self.assertEqual(captured_params[0]["fields"], "status,status_code")
+        self.assertIn("Invalid image aspect ratio", str(ctx.exception))
+        self.assertNotIn("real_secret_token_value", str(ctx.exception))
+
     @classmethod
     def tearDownClass(cls):
         cls.engine.dispose()

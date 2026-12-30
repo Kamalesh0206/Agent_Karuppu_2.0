@@ -422,15 +422,16 @@ class InstagramClient:
             if status_code in ["FINISHED", "PUBLISHED"]:
                 return
             elif status_code in ["ERROR", "EXPIRED"]:
-                error_msg = "Unknown container processing error."
+                error_msg = f"Container status returned {status_code}."
                 try:
                     err_params = {
-                        "fields": "error_message",
+                        "fields": "status,status_code",
                         "access_token": access_token
                     }
                     err_res = cls._requests_retry_session(retries=0).get(url, params=err_params, timeout=5)
                     if err_res.status_code == 200:
-                        error_msg = err_res.json().get("error_message", error_msg)
+                        err_data = err_res.json()
+                        error_msg = err_data.get("status") or err_data.get("status_code") or error_msg
                 except Exception:
                     pass
                 raise InstagramAPIError(f"Media container processing failed: {error_msg}")
