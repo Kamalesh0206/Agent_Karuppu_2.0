@@ -24,13 +24,20 @@ from .schemas import (
     PublishRequest, PostResponse, PublishingQueueResponse, PublishingHistoryResponse, PublishingLogResponse,
     AuditLogResponse, OptimizeRequest, OptimizeResponse, HashtagResponse, EmojiResponse, TranslateRequest, TranslateResponse, QualityScoreResponse,
     ValidateLinkRequest, ValidateLinkResponse, GroupCreate, GroupUpdate, GroupResponse, TokenUpdatePayload,
-    UserReject, UserResetPassword, TransferOwnerPayload, MediaResponse
+    UserReject, UserResetPassword, TransferOwnerPayload, MediaResponse,
+    InstagramAccountDeleteRequest, UserDeleteRequest
 )
 from .security import (
     verify_password, get_password_hash, create_access_token, 
     decode_access_token, encrypt_token, decrypt_token
 )
-from .tasks import process_queue_task, broadcast_status
+from .tasks import (
+    process_queue_task,
+    broadcast_status,
+    CLAIMABLE_STATUSES,
+    ACTIVE_STATUSES,
+    SUCCESS_STATUSES,
+)
 from .celery_app import celery_app
 from .instagram import InstagramClient, InstagramAPIError
 from .gemini import GeminiClient
@@ -1848,14 +1855,23 @@ def publish_post(
     logger.info(f"[Publish Workflow] User validated: {current_user.username} | Request ID: {request_id}")
 
     try:
-        # Check background Celery worker status
+        # Check background Celery worker status safely (broker errors must not block publishing)
         from .worker_service import WorkerService
-        status_info = WorkerService.get_status()
-        worker_active = status_info.get("worker_running", False)
+        worker_active = False
+        try:
+            status_info = WorkerService.get_status()
+            worker_active = bool(status_info.get("worker_running", False))
+        except Exception as status_err:
+            logger.warning(f"[Publish Workflow] Worker status check failed: {status_err}. Using in-process fallback.")
 
         # Validate Media
         if not pub_req.media_url:
             raise ValueError("Media URL is required.")
+        if not pub_req.account_ids:
+            raise HTTPException(status_code=400, detail="At least one Instagram account must be selected.")
+
+        # Deduplicate selected account IDs while preserving order
+        unique_account_ids = list(dict.fromkeys(pub_req.account_ids))
             
         # Auto-detect or normalize media type (VIDEO -> REELS, mp4/mov -> REELS)
         norm_media_type = pub_req.media_type
@@ -1871,6 +1887,27 @@ def publish_post(
                 norm_media_type = "IMAGE"
                 
         logger.info(f"[Publish Workflow] Media validated: type={norm_media_type}, url={pub_req.media_url} | Request ID: {request_id}")
+
+        # Resolve valid, non-deleted accounts before creating the Post record
+        valid_accounts = []
+        skipped_accounts = []
+        for acc_id in unique_account_ids:
+            acc = db.query(InstagramAccount).filter(InstagramAccount.id == acc_id).first()
+            if not acc:
+                logger.warning(f"[Publish Workflow] Instagram account {acc_id} not found | Request ID: {request_id}")
+                skipped_accounts.append({"account_id": acc_id, "reason": "Account not found"})
+                continue
+            if getattr(acc, "is_deleted", False):
+                logger.warning(f"[Publish Workflow] Instagram account {acc_id} (@{acc.instagram_username}) is deleted | Request ID: {request_id}")
+                skipped_accounts.append({"account_id": acc_id, "reason": "Account is deleted"})
+                continue
+            valid_accounts.append(acc)
+
+        if not valid_accounts:
+            raise HTTPException(
+                status_code=400,
+                detail="None of the selected Instagram accounts are available for publishing.",
+            )
 
         logger.info("[Queue] Creating job")
         # 1. Create central Post
@@ -1892,15 +1929,9 @@ def publish_post(
 
         created_queue_items = []
         
-        # 2. Push to queue
-        for acc_id in pub_req.account_ids:
-            acc = db.query(InstagramAccount).filter(InstagramAccount.id == acc_id).first()
-            if not acc:
-                logger.warning(f"[Publish Workflow] Instagram account {acc_id} not found | Request ID: {request_id}")
-                continue
-            
+        # 2. Push one independent queue job per selected account
+        for acc in valid_accounts:
             logger.info(f"[Publish Workflow] Instagram account loaded: @{acc.instagram_username} | Request ID: {request_id}")
-            logger.info(f"[Publish Workflow] Access token loaded for @{acc.instagram_username} | Request ID: {request_id}")
                 
             queue_item = PublishingQueue(
                 post_id=post.id,
@@ -1912,41 +1943,61 @@ def publish_post(
             
             logger.info(f"[Publish Workflow] Queue injection started for @{acc.instagram_username} | Request ID: {request_id}")
             db.add(queue_item)
-            db.commit()
-            db.refresh(queue_item)
             created_queue_items.append(queue_item)
-            logger.info(f"[Queue] Job ID created: {queue_item.id}")
-            logger.info(f"[Publish Workflow] Queue injection completed for @{acc.instagram_username} | Queue Item ID {queue_item.id} | Request ID: {request_id}")
 
-        # 3. Submit queue processing task via Celery or BackgroundTasks fallback
+        db.commit()
+        for queue_item in created_queue_items:
+            db.refresh(queue_item)
+            logger.info(f"[Queue] Job ID created: {queue_item.id}")
+
+        # 3. Dispatch queue jobs: one independent Celery task per account when a worker is active,
+        # otherwise drain all claimable jobs in-process via FastAPI BackgroundTasks.
         task_id = str(uuid.uuid4())
-        logger.info("Submitting publish task...")
-        logger.info(f"Broker URL: {settings.REDIS_URL}")
+        created_queue_ids = [int(item.id) for item in created_queue_items]
+        worker_mode = "celery" if worker_active else "background"
+        logger.info(f"Submitting publish task(s) for queue IDs {created_queue_ids} (mode={worker_mode})...")
         
         if worker_active:
-            try:
-                task = process_queue_task.apply_async(task_id=task_id)
-                logger.info("[Publish Workflow] Task enqueued to active Celery worker.")
-            except Exception as queue_err:
-                logger.warning(f"[Publish Workflow] Celery dispatch error: {queue_err}. Triggering BackgroundTasks fallback.")
-                background_tasks.add_task(process_queue_task)
+            fallback_needed = False
+            for qid in created_queue_ids:
+                try:
+                    process_queue_task.apply_async(
+                        task_id=f"{task_id}-{qid}",
+                        kwargs={"queue_id": qid},
+                    )
+                except Exception as queue_err:
+                    logger.warning(
+                        f"[Publish Workflow] Celery dispatch error for queue #{qid}: {queue_err}. "
+                        "Scheduling in-process fallback."
+                    )
+                    background_tasks.add_task(process_queue_task, queue_id=qid)
+                    fallback_needed = True
+            if fallback_needed:
+                worker_mode = "mixed"
         else:
-            logger.info("[Publish Workflow] Celery worker offline; dispatching in-process FastAPI background task.")
+            logger.info("[Publish Workflow] Celery worker offline; dispatching in-process queue drain task.")
             background_tasks.add_task(process_queue_task)
 
         create_audit_log(
             db=db,
             action="Publishing",
-            description=f"Enqueued publish task ID {post.id} targeting {len(pub_req.account_ids)} accounts.",
+            description=f"Enqueued publish task ID {post.id} targeting {len(created_queue_items)} accounts.",
             user_id=current_user.id,
             ip_address=client_ip
         )
 
         return {
             "task_id": task_id,
-            "status": "queued"
+            "status": "queued",
+            "post_id": int(post.id),
+            "queue_ids": created_queue_ids,
+            "queued_count": len(created_queue_ids),
+            "skipped_accounts": skipped_accounts,
+            "worker_mode": worker_mode,
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         db.rollback()
         tb = traceback.format_exc()
@@ -1970,21 +2021,59 @@ def publish_post(
 @app.post("/publish/{id}/retry")
 @app.post("/api/publish/{id}/retry")
 def retry_failed_publish_item(id: int, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    item = db.query(PublishingQueue).filter(PublishingQueue.id == id).first()
+    item = db.query(PublishingQueue).join(Post).filter(
+        PublishingQueue.id == id,
+        Post.user_id == current_user.id,
+    ).first()
     if not item:
         raise HTTPException(status_code=404, detail="Queue item not found.")
-        
-    item.status = "Waiting"
+
+    if item.status in SUCCESS_STATUSES:
+        raise HTTPException(status_code=409, detail="This job has already published successfully.")
+
+    existing_history = db.query(PublishingHistory).filter(
+        PublishingHistory.post_id == item.post_id,
+        PublishingHistory.account_id == item.account_id,
+    ).first()
+    if existing_history:
+        item.status = "SUCCESS"
+        item.progress_percent = 100
+        item.current_step = "Completed (already published)"
+        db.commit()
+        raise HTTPException(
+            status_code=409,
+            detail="This post has already been published to this account.",
+        )
+
+    if item.status in ACTIVE_STATUSES:
+        raise HTTPException(status_code=409, detail="This job is currently being processed.")
+
+    item.status = "QUEUED"
     item.progress_percent = 0
-    item.current_step = "Retrying Manual Trigger"
+    item.current_step = "Queued for retry"
     item.retry_count = 0
     db.commit()
-    
+
+    from .worker_service import WorkerService
+    worker_active = False
     try:
-        process_queue_task.apply_async()
-    except Exception:
-        background_tasks.add_task(process_queue_task)
-    return {"detail": "Retry enqueued successfully."}
+        worker_active = bool(WorkerService.get_status().get("worker_running", False))
+    except Exception as status_err:
+        logger.warning(f"[Retry] Worker status check failed: {status_err}. Using in-process fallback.")
+
+    if worker_active:
+        try:
+            process_queue_task.apply_async(kwargs={"queue_id": int(item.id)})
+            worker_mode = "celery"
+        except Exception as err:
+            logger.warning(f"[Retry] Celery dispatch error for queue #{item.id}: {err}. Using in-process fallback.")
+            background_tasks.add_task(process_queue_task, queue_id=int(item.id))
+            worker_mode = "background"
+    else:
+        background_tasks.add_task(process_queue_task, queue_id=int(item.id))
+        worker_mode = "background"
+
+    return {"detail": "Retry enqueued successfully.", "queue_id": int(item.id), "worker_mode": worker_mode}
 
 @app.get("/publish-history/{id}/logs", response_model=List[PublishingLogResponse])
 @app.get("/api/publish-history/{id}/logs", response_model=List[PublishingLogResponse])
@@ -2330,10 +2419,6 @@ async def websocket_publishing_progress(websocket: WebSocket):
         manager.disconnect(websocket)
 
 # --- API Alias Endpoints ---
-
-@app.post("/api/publish")
-def api_publish_post(pub_req: PublishRequest, request: Request, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    return publish_post(pub_req, request, db, current_user)
 
 @app.get("/api/publishing/status")
 def api_publishing_status(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):

@@ -132,8 +132,14 @@ export default function PublishingStatusPanel({ onQueueUpdated }: PublishingStat
         axios.get(`${API_URL}/publish/history`, { headers: { Authorization: `Bearer ${token}` } }).catch(() => ({ data: [] }))
       ]);
 
-      setQueueItems(statusRes.data || []);
-      setErrorLogs(errorRes.data || []);
+    // Keep selected modal item synced with latest polled data
+    setQueueItems(statusRes.data || []);
+    setSelectedDetailItem(prev => {
+      if (!prev) return null;
+      const updated = (statusRes.data || []).find((item: QueueItem) => item.id === prev.id);
+      return updated || prev;
+    });
+    setErrorLogs(errorRes.data || []);
       setHistoryItems(historyRes.data || []);
       setError(null);
     } catch (err: any) {
@@ -155,7 +161,7 @@ export default function PublishingStatusPanel({ onQueueUpdated }: PublishingStat
 
     // Setup WebSocket connection if available
     try {
-      const ws = new WebSocket(WS_URL);
+      const ws = new WebSocket(`${WS_URL}/publish/ws`);
       socketRef.current = ws;
 
       ws.onopen = () => {
@@ -165,7 +171,13 @@ export default function PublishingStatusPanel({ onQueueUpdated }: PublishingStat
       ws.onmessage = (event) => {
         try {
           const data = JSON.parse(event.data);
-          if (data.type === "queue_update" || data.event === "queue_updated" || data.type === "publish_progress") {
+          if (
+            data.queue_id !== undefined ||
+            data.status ||
+            data.type === "queue_update" ||
+            data.event === "queue_updated" ||
+            data.type === "publish_progress"
+          ) {
             fetchData();
             if (onQueueUpdated) onQueueUpdated();
           }
@@ -192,8 +204,21 @@ export default function PublishingStatusPanel({ onQueueUpdated }: PublishingStat
   // Helper status checkers
   const isInProgress = (status: string) => {
     const s = (status || '').toUpperCase();
-    return ["WAITING", "PREPARING", "UPLOADING", "CONTAINER CREATED", "PUBLISHING", "RETRYING", "QUEUED"].includes(s) && 
-           !["SUCCESS", "COMPLETED", "FAILED", "CANCELLED"].includes(s);
+    return [
+      "WAITING",
+      "PREPARING",
+      "UPLOADING",
+      "CONTAINER CREATED",
+      "DOWNLOADING",
+      "VALIDATING",
+      "CREATING_CONTAINER",
+      "WAITING_CONTAINER",
+      "PUBLISHING",
+      "RETRYING",
+      "QUEUED",
+      "PENDING",
+      "PENDING QUEUE SLOT"
+    ].includes(s) && !["SUCCESS", "COMPLETED", "FAILED", "CANCELLED", "ERROR"].includes(s);
   };
 
   const isSuccess = (status: string) => {
@@ -208,7 +233,11 @@ export default function PublishingStatusPanel({ onQueueUpdated }: PublishingStat
 
   const isPending = (status: string) => {
     const s = (status || '').toUpperCase();
-    return ["QUEUED", "WAITING", "PREPARING", "PENDING"].includes(s);
+    return ["QUEUED", "WAITING", "PREPARING", "PENDING", "PENDING QUEUE SLOT", "RETRYING"].includes(s);
+  };
+
+  const canRetry = (status: string) => {
+    return isFailed(status) || isPending(status);
   };
 
   // Filter datasets
@@ -299,7 +328,7 @@ export default function PublishingStatusPanel({ onQueueUpdated }: PublishingStat
     if (["FAILED", "CANCELLED", "ERROR"].includes(s)) {
       return "bg-red-500/10 border-red-500/30 text-red-400";
     }
-    if (["QUEUED", "WAITING", "PREPARING"].includes(s)) {
+    if (["QUEUED", "WAITING", "PREPARING", "PENDING", "PENDING QUEUE SLOT", "RETRYING"].includes(s)) {
       return "bg-amber-500/10 border-amber-500/30 text-amber-400";
     }
     return "bg-blue-500/10 border-blue-500/30 text-blue-400";
@@ -656,8 +685,22 @@ export default function PublishingStatusPanel({ onQueueUpdated }: PublishingStat
                             </div>
 
                             <p className="text-xs text-slate-400 truncate max-w-md">
-                              {item.post?.caption || item.current_step || "No caption details"}
+                              {item.post?.caption || "No caption"}
                             </p>
+
+                            {item.current_step && (
+                              <p className={`text-[11px] font-mono truncate max-w-md ${
+                                isFailed(item.status)
+                                  ? "text-red-400"
+                                  : isPending(item.status)
+                                  ? "text-amber-400"
+                                  : isSuccess(item.status)
+                                  ? "text-green-400/80"
+                                  : "text-blue-400"
+                              }`}>
+                                {item.current_step}
+                              </p>
+                            )}
 
                             <p className="text-[10px] text-slate-500 font-mono">
                               Created: {new Date(item.created_at).toLocaleString()}
@@ -671,14 +714,18 @@ export default function PublishingStatusPanel({ onQueueUpdated }: PublishingStat
                             {item.status}
                           </span>
 
-                          {/* Retry button for failed items */}
-                          {isFailed(item.status) && (
+                          {/* Retry button for failed or stuck pending items */}
+                          {canRetry(item.status) && (
                             <button
                               type="button"
                               onClick={(e) => handleRetry(item.id, e)}
                               disabled={retryingIds[item.id]}
-                              className="px-3 py-1.5 bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 text-red-400 hover:text-red-300 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
-                              title="Retry Publishing"
+                              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 disabled:opacity-50 border ${
+                                isFailed(item.status)
+                                  ? "bg-red-500/10 hover:bg-red-500/20 border-red-500/30 text-red-400 hover:text-red-300"
+                                  : "bg-amber-500/10 hover:bg-amber-500/20 border-amber-500/30 text-amber-400 hover:text-amber-300"
+                              }`}
+                              title={isFailed(item.status) ? "Retry Publishing" : "Retry Stuck Job"}
                             >
                               <RotateCcw size={12} className={retryingIds[item.id] ? "animate-spin" : ""} />
                               <span>{retryingIds[item.id] ? "Retrying..." : "Retry"}</span>
@@ -887,7 +934,7 @@ export default function PublishingStatusPanel({ onQueueUpdated }: PublishingStat
 
               {/* Modal Footer */}
               <div className="p-4 bg-slate-950 border-t border-slate-800 flex justify-between items-center gap-4">
-                {isFailed(selectedDetailItem.status) ? (
+                {canRetry(selectedDetailItem.status) ? (
                   <button
                     type="button"
                     onClick={(e) => {
@@ -897,7 +944,7 @@ export default function PublishingStatusPanel({ onQueueUpdated }: PublishingStat
                     className="px-5 py-2.5 bg-purple-500 hover:bg-purple-400 text-slate-950 font-bold rounded-xl text-xs flex items-center gap-2 cursor-pointer transition-all"
                   >
                     <RotateCcw size={14} />
-                    <span>Retry Publishing Now</span>
+                    <span>{isFailed(selectedDetailItem.status) ? "Retry Publishing Now" : "Retry Stuck Job Now"}</span>
                   </button>
                 ) : (
                   <div />

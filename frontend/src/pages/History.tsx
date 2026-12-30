@@ -184,15 +184,22 @@ export default function PublishingHistory() {
                     {item.post.caption || "No caption"}
                   </td>
                   <td className="px-6 py-4 whitespace-nowrap">
-                    <span className={`px-2.5 py-1 rounded-full text-xs font-bold ${
-                      item.status === "Failed" 
-                        ? "bg-red-500/10 text-red-400 border border-red-500/20" 
-                        : item.status === "Completed"
-                        ? "bg-green-500/10 text-green-400 border border-green-500/20"
-                        : "bg-yellow-500/10 text-yellow-400 border border-yellow-500/20"
-                    }`}>
-                      {item.status}
-                    </span>
+                    {(() => {
+                      const statusUpper = (item.status || '').toUpperCase();
+                      const isFailedStatus = ["FAILED", "CANCELLED", "ERROR"].includes(statusUpper);
+                      const isSuccessStatus = ["SUCCESS", "COMPLETED"].includes(statusUpper);
+                      return (
+                        <span className={`px-2.5 py-1 rounded-full text-xs font-bold ${
+                          isFailedStatus
+                            ? "bg-red-500/10 text-red-400 border border-red-500/20"
+                            : isSuccessStatus
+                            ? "bg-green-500/10 text-green-400 border border-green-500/20"
+                            : "bg-yellow-500/10 text-yellow-400 border border-yellow-500/20"
+                        }`}>
+                          {item.status}
+                        </span>
+                      );
+                    })()}
                   </td>
                   <td className="px-6 py-4 text-xs text-slate-500">
                     {item.current_step || "N/A"}
@@ -206,7 +213,7 @@ export default function PublishingHistory() {
                       >
                         <FileText size={15} />
                       </button>
-                      {item.status === "Failed" && (
+                      {["FAILED", "CANCELLED", "ERROR", "QUEUED", "WAITING", "PENDING", "PENDING QUEUE SLOT", "RETRYING"].includes((item.status || '').toUpperCase()) && (
                         <button
                           onClick={() => handleRetry(item.id)}
                           title="Retry Job"
